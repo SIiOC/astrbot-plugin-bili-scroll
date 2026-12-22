@@ -21,7 +21,16 @@ from astrbot.api import AstrBotConfig, FunctionTool
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star
-from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+
+try:  # 官方推荐接口；旧版本回退到 get_astrbot_plugin_data_path
+    from astrbot.api.star import StarTools
+except Exception:  # noqa: BLE001
+    StarTools = None
+
+try:
+    from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+except Exception:  # noqa: BLE001
+    get_astrbot_plugin_data_path = None
 
 try:  # 新版本才有临时内容块；旧版本回退到 system_prompt 追加
     from astrbot.core.agent.message import TextPart
@@ -88,7 +97,11 @@ class BiliScrollPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
         self.cfg = config or {}
-        self.store = Store(get_astrbot_plugin_data_path() + "/" + PLUGIN_NAME)
+        if StarTools is not None and hasattr(StarTools, "get_data_dir"):
+            data_dir = StarTools.get_data_dir(PLUGIN_NAME)
+        else:
+            data_dir = get_astrbot_plugin_data_path() + "/" + PLUGIN_NAME
+        self.store = Store(data_dir)
         self.client = BiliClient(self.store, proxy=self._cfg("proxy", ""))
         self._umo: str | None = None
         self._loop_task: asyncio.Task | None = None
@@ -256,6 +269,29 @@ class BiliScrollPlugin(Star):
             return start_m <= minutes < end_m
         return minutes >= start_m or minutes < end_m
 
+    def _proactive_gap_blocked(self, state: dict, now: datetime) -> bool:
+        """检查是否仍在最短间隔或拟人随机冷却期（proactive_next_ts）内。"""
+        now_ts = now.timestamp()
+        gap = max(0, self._cfg_int("proactive_min_gap_minutes", 120)) * 60
+        last_share = float(state.get("proactive_last_ts") or 0)
+        if gap and last_share and now_ts - last_share < gap:
+            return True
+        next_ts = float(state.get("proactive_next_ts") or 0)
+        if next_ts and now_ts < next_ts:
+            if gap and last_share:
+                max_wait = max(gap * 2.5, gap + 7200)
+                if next_ts > last_share + max_wait:
+                    return now_ts < last_share + max_wait
+            return True
+        return False
+
+    def _schedule_next_proactive(self, now: datetime, *, shared: bool) -> float:
+        gap_minutes = max(0, self._cfg_int("proactive_min_gap_minutes", 120))
+        delay = logic.next_proactive_delay_seconds(
+            gap_minutes, now.hour, shared=shared
+        )
+        return (now.timestamp() + delay) if delay > 0 else 0.0
+
     def _proactive_due(self, now: datetime) -> tuple[bool, str]:
         """是否该主动刷一次；返回 (是否, 原因)。"""
         if not bool(self._cfg("proactive_share", False)):
@@ -276,9 +312,7 @@ class BiliScrollPlugin(Star):
         shares = int((state.get("proactive_shares") or {}).get(today, 0))
         if max_day and shares >= max_day:
             return False, "quota"
-        gap = max(0, self._cfg_int("proactive_min_gap_minutes", 120)) * 60
-        last_share = float(state.get("proactive_last_ts") or 0)
-        if gap and last_share and now.timestamp() - last_share < gap:
+        if self._proactive_gap_blocked(state, now):
             return False, "gap"
         if self._proactive_quiet(now):
             return False, "quiet"
@@ -334,9 +368,7 @@ class BiliScrollPlugin(Star):
         if max_day and shares >= max_day:
             return "quota"
         if not test:
-            gap = max(0, self._cfg_int("proactive_min_gap_minutes", 120)) * 60
-            last_share = float(state.get("proactive_last_ts") or 0)
-            if gap and last_share and now.timestamp() - last_share < gap:
+            if self._proactive_gap_blocked(state, now):
                 return "gap"
             if self._proactive_quiet(now):
                 return "quiet"
@@ -413,6 +445,11 @@ class BiliScrollPlugin(Star):
             seen = self.store.seen_bvids()
             unseen = [item for item in candidates if item.get("bvid") not in seen][:6]
             if not unseen:
+                if not test:
+                    next_ts = self._schedule_next_proactive(now, shared=False)
+                    self.store.update_state(
+                        lambda latest: latest.update({"proactive_next_ts": next_ts})
+                    )
                 return "empty"
 
             min_chars = self._cfg_int("min_subtitle_chars", 30)
@@ -502,6 +539,8 @@ class BiliScrollPlugin(Star):
             if seen_entries:
                 self.store.append_seen(seen_entries)
             if picked:
+                next_ts = self._schedule_next_proactive(now, shared=True)
+
                 def save_share(state: dict) -> None:
                     share_map = dict(state.get("proactive_shares") or {})
                     share_map[today] = int(share_map.get(today, 0)) + 1
@@ -509,8 +548,24 @@ class BiliScrollPlugin(Star):
                         key: share_map[key] for key in sorted(share_map)[-14:]
                     }
                     state["proactive_last_ts"] = now.timestamp()
+                    state["proactive_next_ts"] = next_ts
 
                 self.store.update_state(save_share)
+                if next_ts:
+                    self.logger.info(
+                        "[bili-scroll] 下次主动刷最早在 %s 后",
+                        datetime.fromtimestamp(next_ts).strftime("%H:%M"),
+                    )
+            elif not test:
+                next_ts = self._schedule_next_proactive(now, shared=False)
+                self.store.update_state(
+                    lambda latest: latest.update({"proactive_next_ts": next_ts})
+                )
+                if next_ts:
+                    self.logger.debug(
+                        "[bili-scroll] 主动刷未挑中，休整至 %s 后再看",
+                        datetime.fromtimestamp(next_ts).strftime("%H:%M"),
+                    )
             if self.client.risk_count >= risk_threshold:
                 cooldown_minutes = max(5, self._cfg_int("risk_cooldown_minutes", 60, minimum=5))
                 self.store.update_state(
@@ -657,16 +712,45 @@ class BiliScrollPlugin(Star):
             login_text = f"已登录：{name}" if name else "已登录"
             if name:
                 # self_info 期间可能有评论/LLM记账，不可回写 await 前的旧快照。
+                self.store.update_state(
+                    lambda latest: latest.update(
+                        {
+                            "login_name": name,
+                            "login_name_ts": int(datetime.now().timestamp()),
+                        }
+                    )
+                )
                 state = self.store.load_state()
-                state["login_name"] = name
-                state["login_name_ts"] = int(datetime.now().timestamp())
-                self.store.save_state(state)
         except NotLoggedInError:
             pass
         except Exception as exc:  # noqa: BLE001
             login_text = f"登录态异常：{exc}"
         last_run = state.get("last_run_at") or "从未"
         auto_text = "开" if bool(self._cfg("auto_run", False)) else "关"
+        dm_mode = self._dm_mode()
+        dm_mode_text = {
+            "off": "关",
+            "only": "只发 B站私信",
+            "both": "聊天 + B站私信",
+        }.get(dm_mode, "关")
+        dm_daily = self._cfg_int("dm_share_daily_limit", 10, minimum=1)
+        dm_shared = (state.get("dm_shared") or {}).get(today) or []
+        dm_sent = len([x for x in dm_shared if str(x).strip()])
+        dm_remaining = max(0, dm_daily - dm_sent)
+        dm_text = f"{dm_mode_text}"
+        if dm_mode != "off":
+            dm_text += f"（今日已发 {dm_sent}/{dm_daily}，剩余 {dm_remaining}）"
+        delivery = str(self._cfg("proactive_delivery", "comment") or "comment")
+        delivery_text = {
+            "comment": "公开评论",
+            "dm": "B站私信",
+            "both": "公开评论 + B站私信",
+        }.get(delivery, "公开评论")
+        proactive_text = (
+            f"关（{delivery_text}）"
+            if not bool(self._cfg("proactive_share", False))
+            else delivery_text
+        )
         comment_on = bool(self._cfg("auto_comment", False))
         comment_text = (
             f"开（每轮 ≤{self._cfg_int('comment_per_round', 1, minimum=1)} 条，"
@@ -679,6 +763,8 @@ class BiliScrollPlugin(Star):
                 [
                     f"登录：{login_text}",
                     f"今日已挑：{picked}/{per_day if per_day else '不限'}",
+                    f"B站私信：{dm_text}",
+                    f"主动分享：{proactive_text}",
                     f"上次运行：{last_run}",
                     f"自动运行：{auto_text}（{self._cfg('run_at', '22:00')}）",
                     f"自动评论：{comment_text}",
@@ -725,6 +811,38 @@ class BiliScrollPlugin(Star):
             self.logger.warning("[bili-scroll] 登录轮询任务异常：%s", exc)
 
     # ---------------- 自动运行循环 ----------------
+    def _due_auto_slot(
+        self, now: datetime, state: dict
+    ) -> tuple[str | None, list[str], bool]:
+        """返回 (当前应跑时段, 到点应记账的所有时段, 今天是否全部跑完)。"""
+        slots = logic.parse_run_slots(str(self._cfg("run_at", "22:00") or "22:00"))
+        if not slots:
+            parsed = self._parse_hhmm(str(self._cfg("run_at", "22:00") or "22:00"))
+            slots = [parsed] if parsed else []
+        if not slots:
+            return None, [], False
+        today = now.strftime("%Y-%m-%d")
+        if len(slots) == 1 and state.get("last_auto_date") == today:
+            return None, [], True
+        done_map = state.get("auto_slots_done")
+        done_today = {
+            str(item)
+            for item in (
+                (done_map.get(today) if isinstance(done_map, dict) else None) or []
+            )
+        }
+        all_labels = [f"{hour:02d}:{minute:02d}" for hour, minute in slots]
+        due_labels = [
+            f"{hour:02d}:{minute:02d}"
+            for hour, minute in slots
+            if (now.hour, now.minute) >= (hour, minute)
+        ]
+        pending = [label for label in due_labels if label not in done_today]
+        if not pending:
+            return None, [], set(all_labels).issubset(done_today)
+        merged_done = sorted(done_today | set(due_labels))
+        return pending[-1], merged_done, set(all_labels).issubset(merged_done)
+
     async def _auto_loop(self) -> None:
         await asyncio.sleep(10)
         while True:
@@ -737,12 +855,10 @@ class BiliScrollPlugin(Star):
                 now = datetime.now()
                 if bool(self._cfg("peak_valley", False)) and not self._in_valley(now):
                     continue
-                run_at = self._parse_hhmm(self._cfg("run_at", "22:00"))
-                if run_at and (now.hour, now.minute) < run_at:
-                    continue
                 state = self.store.load_state()
                 today = now.strftime("%Y-%m-%d")
-                if state.get("last_auto_date") == today:
+                slot, merged_done, all_done = self._due_auto_slot(now, state)
+                if not slot:
                     continue
                 last_attempt = float(state.get("last_attempt_ts") or 0)
                 if last_attempt and now.timestamp() - last_attempt < 1800:
@@ -751,12 +867,20 @@ class BiliScrollPlugin(Star):
                 if float(state.get("cooldown_until") or 0) > now.timestamp():
                     continue
                 result = await self._run_round(self._umo, source="auto")
-                state = self.store.load_state()
-                if result in {"ok", "empty", "quota", "no_login", "limit"}:
-                    state["last_auto_date"] = today
-                else:
-                    state["last_attempt_ts"] = now.timestamp()
-                self.store.save_state(state)
+
+                def _mark_auto(latest: dict) -> None:
+                    if result in {"ok", "empty", "quota", "no_login", "limit"}:
+                        slots_map = dict(latest.get("auto_slots_done") or {})
+                        slots_map[today] = merged_done
+                        latest["auto_slots_done"] = {
+                            k: slots_map[k] for k in sorted(slots_map)[-7:]
+                        }
+                        if all_done:
+                            latest["last_auto_date"] = today
+                    else:
+                        latest["last_attempt_ts"] = now.timestamp()
+
+                self.store.update_state(_mark_auto)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -1262,9 +1386,12 @@ class BiliScrollPlugin(Star):
             return logic.render_verdict(None, fallback_reason=f"判断失败：{exc}", ok=False)
 
         text = getattr(response, "completion_text", "") or ""
-        data = logic.extract_json(text)
+        data = logic.extract_json(text, expected_keys=("quality", "worth"))
         if data is None:
-            return logic.render_verdict(None, fallback_reason="模型未返回合法 JSON", ok=False)
+            reason = logic.summarize_json_failure(
+                text, expected_keys=("quality", "worth")
+            )
+            return logic.render_verdict(None, fallback_reason=reason, ok=False)
         verdict = logic.render_verdict(data, ok=True)
         score = logic.score_candidate(preference, verdict["quality"], preference_weight)
         verdict["preference"] = int(preference)
@@ -1304,12 +1431,24 @@ class BiliScrollPlugin(Star):
                     conv_persona_id = getattr(conv, "persona_id", None) if conv else None
             if conv_persona_id:
                 platform_name = umo.split(":")[0] if ":" in umo else "webchat"
-                result = await pm.resolve_selected_persona(
-                    umo=umo,
-                    conversation_persona_id=conv_persona_id,
-                    platform_name=platform_name,
-                    provider_settings={},
-                )
+                # 宿主 4.30 起 resolve_selected_persona 签名收敛为
+                # (umo, platform_name) 并返回三元组；旧宿主（<=4.29）还接受
+                # conversation_persona_id / provider_settings 并返回四元组。
+                # 旧写法在新宿主上抛 TypeError，会被外层 except 吞掉并静默
+                # 回落到“默认助手人设”（实测 4.30.3 上即是如此），因此这里
+                # 新签名优先、旧签名兜底。
+                try:
+                    result = await pm.resolve_selected_persona(
+                        umo=umo,
+                        platform_name=platform_name,
+                    )
+                except TypeError:
+                    result = await pm.resolve_selected_persona(
+                        umo=umo,
+                        conversation_persona_id=conv_persona_id,
+                        platform_name=platform_name,
+                        provider_settings={},
+                    )
                 persona = result[1] if isinstance(result, (tuple, list)) and len(result) > 1 else None
                 text = self._persona_text(persona)
                 if text:
@@ -1441,7 +1580,9 @@ class BiliScrollPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             self.logger.warning("[bili-scroll] 评论复核调用失败，按不通过处理：%s", exc)
             return False, "复核失败"
-        payload = logic.extract_json(getattr(response, "completion_text", ""))
+        payload = logic.extract_json(
+            getattr(response, "completion_text", ""), expected_keys=("safe",)
+        )
         if not isinstance(payload, dict) or "safe" not in payload:
             return False, "复核未返回有效 JSON"
         # 只接受 JSON 布尔 true；字符串 "false"/"0" 一律按不通过处理（fail closed）
@@ -1680,7 +1821,21 @@ class BiliScrollPlugin(Star):
             try:
                 sent = await self.context.send_message(umo, MessageChain([Plain(chunk)]))
             except Exception as exc:  # noqa: BLE001
-                self.logger.error("[bili-scroll] 推送异常：%s", exc)
+                exc_type = type(exc).__name__
+                if exc_type == "ApiNotAvailable":
+                    self.logger.warning(
+                        "[bili-scroll] 推送暂不可用（%s: %r；平台连接可能临时断开或缺少 self_id 路由，目标：%s）",
+                        exc_type,
+                        exc,
+                        umo,
+                    )
+                else:
+                    self.logger.error(
+                        "[bili-scroll] 推送异常（%s: %r，目标：%s）",
+                        exc_type,
+                        exc,
+                        umo,
+                    )
                 return False
             if sent is False:
                 self.logger.warning(

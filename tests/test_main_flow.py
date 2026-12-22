@@ -1205,5 +1205,208 @@ class TestProactiveShare(unittest.TestCase):
         self.assertEqual(asyncio.run(plugin._run_proactive(test=True)), "quota")
 
 
+class _CaptureLogger:
+    def __init__(self) -> None:
+        self.records: list[tuple[str, str]] = []
+
+    def _log(self, level: str, msg: str, *args) -> None:
+        rendered = msg % args if args else str(msg)
+        self.records.append((level, rendered))
+
+    def debug(self, msg: str, *args) -> None:
+        self._log("DEBUG", msg, *args)
+
+    def info(self, msg: str, *args) -> None:
+        self._log("INFO", msg, *args)
+
+    def warning(self, msg: str, *args) -> None:
+        self._log("WARNING", msg, *args)
+
+    def error(self, msg: str, *args) -> None:
+        self._log("ERROR", msg, *args)
+
+
+class TestPushAndJudgeDiagnostics(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cfg = {
+            "per_day": 5,
+            "keywords": ["DSH"],
+            "days": 7,
+            "max_candidates": 5,
+            "min_subtitle_chars": 10,
+            "read_comments": False,
+            "report_level": "full",
+            "push_chunk_size": 1500,
+            "auto_comment": False,
+            "push_qq": True,
+        }
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_push_logs_api_not_available_with_type_and_repr(self):
+        class ApiNotAvailable(Exception):
+            pass
+
+        plugin = make_plugin(
+            self._tmp.name, dict(self.cfg), FakeClient([], {}, {}), {}
+        )
+        capture = _CaptureLogger()
+        plugin.logger = capture
+
+        async def _raise_unavailable(_umo, _chain):
+            raise ApiNotAvailable()
+
+        plugin.context.send_message = _raise_unavailable
+        ok = asyncio.run(plugin._push("qq_napcat:FriendMessage:123", "测试消息"))
+        self.assertFalse(ok)
+        self.assertEqual(len(capture.records), 1)
+        level, msg = capture.records[0]
+        self.assertEqual(level, "WARNING")
+        self.assertIn("ApiNotAvailable", msg)
+        self.assertIn("ApiNotAvailable()", msg)
+        self.assertIn("self_id", msg)
+        self.assertIn("qq_napcat:FriendMessage:123", msg)
+
+    def test_push_logs_other_empty_exception_with_type_and_repr(self):
+        class BarePushError(Exception):
+            pass
+
+        plugin = make_plugin(
+            self._tmp.name, dict(self.cfg), FakeClient([], {}, {}), {}
+        )
+        capture = _CaptureLogger()
+        plugin.logger = capture
+
+        async def _raise_bare(_umo, _chain):
+            raise BarePushError()
+
+        plugin.context.send_message = _raise_bare
+        ok = asyncio.run(plugin._push("qq_napcat:FriendMessage:123", "测试消息"))
+        self.assertFalse(ok)
+        self.assertEqual(len(capture.records), 1)
+        level, msg = capture.records[0]
+        self.assertEqual(level, "ERROR")
+        self.assertIn("BarePushError", msg)
+        self.assertIn("BarePushError()", msg)
+
+    def test_judge_non_json_includes_diagnostic_summary_and_keeps_unseen(self):
+        item = make_item("BV1ETUWziETQ", "测试视频")
+        plugin = make_plugin(
+            self._tmp.name,
+            dict(self.cfg),
+            FakeClient([item], {item["bvid"]: "字幕内容" * 10}, {}),
+            {},
+        )
+        capture = _CaptureLogger()
+        plugin.logger = capture
+        plugin.context.judge_reply = "当前对话中未包含具体的 JSON 字段格式要求，请补充。\n示例：{\"has_ad\": true}"
+        verdict = asyncio.run(
+            plugin._judge(item, "字幕内容" * 10, [], umo="test:FriendMessage:1", timeout=10)
+        )
+        self.assertFalse(verdict["ok"])
+        self.assertIn("模型未返回合法 JSON", verdict["reason"])
+        self.assertIn("缺少必要字段", verdict["reason"])
+        self.assertIn("has_ad", verdict["reason"])
+
+        # 空响应也应明确标注
+        plugin.context.judge_reply = "   "
+        verdict_empty = asyncio.run(
+            plugin._judge(item, "字幕内容" * 10, [], umo="test:FriendMessage:1", timeout=10)
+        )
+        self.assertFalse(verdict_empty["ok"])
+        self.assertIn("空响应", verdict_empty["reason"])
+
+    def test_judge_accepts_think_and_unescaped_quotes(self):
+        item = make_item("BV152UMz9Ewz", "情感视频")
+        plugin = make_plugin(
+            self._tmp.name,
+            dict(self.cfg),
+            FakeClient([item], {item["bvid"]: "字幕内容" * 10}, {}),
+            {},
+        )
+        plugin.context.judge_reply = (
+            '<think>思考一下 {"quality": 99}</think>\n'
+            '{"quality": 32, "worth": false, "reason": "这是借"情感咨询师"之口的内容", "one_liner": "不建议看"}'
+        )
+        verdict = asyncio.run(
+            plugin._judge(item, "字幕内容" * 10, [], umo="test:FriendMessage:1", timeout=10)
+        )
+        self.assertTrue(verdict["ok"])
+        self.assertEqual(verdict["quality"], 32)
+        self.assertIn("情感咨询师", verdict["reason"])
+
+    def test_proactive_empty_and_shared_set_next_cooldown(self):
+        # 1. 空刷（没有候选或未挑中）也必须写入 proactive_next_ts，避免每分钟重刷
+        plugin = make_plugin(
+            self._tmp.name,
+            {
+                **self.cfg,
+                "proactive_share": True,
+                "proactive_delivery": "dm",
+                "dm_uid": 186630420,
+                "mention_name": "主号",
+                "proactive_min_gap_minutes": 90,
+                "proactive_quiet_start": "00:00",
+                "proactive_quiet_end": "00:00",
+                "proactive_idle_minutes": 30,
+                "proactive_max_per_day": 5,
+            },
+            FakeClient([], {}, {}),
+            {},
+        )
+        state = plugin.store.load_state()
+        state["last_user_active_ts"] = time.time() - 3600
+        plugin.store.save_state(state)
+        self.assertEqual(asyncio.run(plugin._run_proactive()), "empty")
+        after_empty = plugin.store.load_state()
+        self.assertGreater(float(after_empty.get("proactive_next_ts") or 0), time.time())
+        due, reason = plugin._proactive_due(datetime.now())
+        self.assertFalse(due)
+        self.assertEqual(reason, "gap")
+
+        # 2. 分享成功后同样写入 >= min_gap 的随机 proactive_next_ts
+        item = make_item("BV1Pace00001", "值得看的视频")
+        plugin.client = FakeClient([item], {item["bvid"]: "字幕内容" * 10}, {})
+        plugin.client.home_feed_items = [item]
+        plugin.store.update_state(lambda s: s.update({"proactive_next_ts": 0}))
+        self.assertEqual(asyncio.run(plugin._run_proactive()), "shared")
+        after_share = plugin.store.load_state()
+        self.assertGreaterEqual(
+            float(after_share["proactive_next_ts"]) - float(after_share["proactive_last_ts"]),
+            90 * 60 - 1,
+        )
+
+    def test_multi_slot_run_at_due_and_no_backfill_burst(self):
+        plugin = make_plugin(
+            self._tmp.name,
+            {**self.cfg, "run_at": "12:30, 18:30, 21:30"},
+            FakeClient([], {}, {}),
+            {},
+        )
+        day = datetime(2026, 12, 22, 12, 0)
+        slot, done, all_done = plugin._due_auto_slot(day, {})
+        self.assertIsNone(slot)
+        self.assertFalse(all_done)
+
+        # 12:30 到点，仅跑 12:30
+        slot, done, all_done = plugin._due_auto_slot(datetime(2026, 12, 22, 12, 30), {})
+        self.assertEqual(slot, "12:30")
+        self.assertEqual(done, ["12:30"])
+        self.assertFalse(all_done)
+
+        # 12:30 已完成，15:00 不重复跑
+        state_mid = {"auto_slots_done": {"2026-12-22": ["12:30"]}}
+        slot, _, _ = plugin._due_auto_slot(datetime(2026, 12, 22, 15, 0), state_mid)
+        self.assertIsNone(slot)
+
+        # 如果关机错过 12:30 和 18:30，22:00 重启只跑最新 21:30 一轮并把前面一并记账
+        slot, done, all_done = plugin._due_auto_slot(datetime(2026, 12, 22, 22, 0), {})
+        self.assertEqual(slot, "21:30")
+        self.assertEqual(done, ["12:30", "18:30", "21:30"])
+        self.assertTrue(all_done)
+
+
 if __name__ == "__main__":
     unittest.main()

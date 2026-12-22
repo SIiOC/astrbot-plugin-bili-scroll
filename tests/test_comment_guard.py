@@ -220,7 +220,9 @@ class CommentGuardTest(unittest.TestCase):
         event = type("Event", (), {"plain_result": lambda self, text: text})()
         async def read_status():
             return [x async for x in self.plugin.bili_status(event)]
-        asyncio.run(read_status())
+        text = asyncio.run(read_status())[0]
+        self.assertIn("B站私信：", text)
+        self.assertIn("主动分享：", text)
         self.assertEqual(self.plugin.store.load_state()["comment_guard"]["count"], 4)
 
 

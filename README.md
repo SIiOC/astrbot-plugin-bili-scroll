@@ -46,7 +46,7 @@ https://github.com/SIiOC/astrbot-plugin-bili-scroll
 ```
 /bili_login     # 发一张 B 站登录二维码，手机扫码并在手机上确认
 /bili_scroll    # 立即跑一轮；同时把当前会话登记为日报推送目标
-/bili_status    # 看登录状态、今日已挑条数、上次运行时间
+/bili_status    # 看登录状态、今日已挑条数、B站私信今日额度、主动分享通道、上次运行时间
 /bili_force     # 忽略今日配额再跑一轮
 /bili_sent      # 最近发给你的日报 / B站私信 / B站评论记录
 ```
@@ -91,8 +91,8 @@ https://github.com/SIiOC/astrbot-plugin-bili-scroll
 - 刷什么：`proactive_source=mixed`（默认）时取首页推荐流 + 关键词相关视频混合打乱，最多看 6 条候选；`recommend` 只刷首页推荐；`keywords` 只搜关键词
 - 分享形式由 `proactive_delivery` 决定：`comment`=公开评论 @ 你（默认）；`dm`=只发 B站私信；`both`=先发 B站私信，再尝试公开评论。`dm` 不经过 `auto_comment`，但共用 `dm_uid`、`dm_share_daily_limit`、`dm_share_interval` 和当天已分享 BV 去重；公开评论仍走全部防滥用闸门。日报私信仍由 `dm_mode` 单独控制。
 - 可见性说明：B 站新号或短时间连续评论可能先进入审核，20 秒后复核可能还是 `visible=false`，稍后（几分钟到几小时）再看；正常间隔下不会连续触发
-- 硬限制：每天最多 `proactive_max_per_day` 次（默认 2）、两次至少隔 `proactive_min_gap_minutes`（默认 120 分钟）、`proactive_quiet_start`–`proactive_quiet_end`（默认 23:00–08:00）不主动发
-- 允许「刷了但没分享」：真人也会刷半天没东西可发，这一样不消耗分享次数
+- 硬限制：每天最多 `proactive_max_per_day` 次（默认 2）、两次至少隔 `proactive_min_gap_minutes`（默认 120 分钟，实际间隔会按午休/晚间/白天时段自动叠加随机抖动）、`proactive_quiet_start`–`proactive_quiet_end`（默认 23:00–08:00）不主动发
+- 允许「刷了但没分享」：真人也会刷半天没东西可发，这一样不消耗分享次数，且空刷后会短暂休整一阵不会每分钟连刷
 - 想手动试一次：页面操作栏「刷一条（主动分享）」——忽略沉寂与安静时段，但仍受主动分享每日次数和所选投递通道的限制
 
 ## 搜索结果比重
@@ -224,13 +224,13 @@ AstrBot WebUI →「插件 WebUI」→「刷会儿B站」（插件详情页里�
 |---|---|---|
 | `auto_run` | false | 每日自动跑一轮（需要平台支持主动消息） |
 | `nl_trigger` | true | 允许「你去刷会视频吧」这类命令式短句直接触发（仅管理员、整句短句） |
-| `run_at` | "22:00" | 自动运行时间（HH:MM） |
+| `run_at` | "22:00" | 自动运行时间（HH:MM，支持逗号分隔多个时段，最多 6 个） |
 | `peak_valley` | false | 只在 12:00–14:00 / 18:00–09:00 谷时窗跑 |
 | `proactive_share` | false | 会话沉寂时自己刷视频分享 |
 | `proactive_delivery` | "comment" | comment=公开评论 / dm=只发 B站私信 / both=两者都试；dm 不要求 auto_comment |
 | `proactive_idle_minutes` | 30 | 主人会话安静多少分钟后才刷（5–1440） |
 | `proactive_max_per_day` | 2 | 每天最多主动分享几次（0–10；0 = 不限，不建议） |
-| `proactive_min_gap_minutes` | 120 | 两次主动分享最短间隔（0–1440） |
+| `proactive_min_gap_minutes` | 120 | 两次主动分享最短间隔（0–1440；按时段叠加随机抖动，空刷也会休整） |
 | `proactive_quiet_start` | "23:00" | 安静时段开始（HH:MM） |
 | `proactive_quiet_end` | "08:00" | 安静时段结束（HH:MM；与开始相同表示不设） |
 | `proactive_source` | "mixed" | mixed / recommend / keywords：主动刷的内容来源 |

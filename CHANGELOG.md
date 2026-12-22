@@ -2,6 +2,30 @@
 
 本项目遵循语义化版本（`MAJOR.MINOR.PATCH`）。版本号在 `metadata.yaml` 中维护。
 
+## 0.15.0 — 2026-12-22
+
+### 新增与优化
+
+- **拟人刷视频节奏**：主动刷在 `proactive_min_gap_minutes` 基础上叠加时段权重（午休/晚间略密、上午/下午略稀）与 `1.0x–1.6x` 随机抖动，持久化下一次最早触发时间 `proactive_next_ts`（绝不短于最小间隔，重启不丢）
+- **空刷冷却保护**：主动刷未找到新视频或未挑中（`empty` / `nothing`）时同样进入休整冷却，不再每分钟连续重试
+- **多时段自动运行**：`run_at` 支持逗号分隔多个 `HH:MM` 时段（如 `12:30, 21:30`，最多 6 个），按天记录 `auto_slots_done`；错过多个时段重启时仅执行最新时段不连补；WebUI 配置校验与“下次自动运行”同步适配
+
+### 修复
+
+- **AstrBot 4.30 兼容**：`resolve_selected_persona` 优先使用 4.30 新签名 `(umo, platform_name)`，旧宿主自动回退旧签名，避免回落默认助手人设
+- **抽帧视频流安全重定向**：`download_video` 改为手动受控跟随 `301/302/303/307/308`（最多 5 跳），每一跳均校验 `is_safe_media_url`（强制 HTTPS 公网无凭据），仅携带 `User-Agent`/`Referer`/`Range` 并使用 `DummyCookieJar` 防 Cookie 泄漏，同时修复空消息异常（如 `TimeoutError()`）日志空白问题
+- **模型判断 JSON 解析加固**：`extract_json` 剥离 `<think>`/`<thinking>`、兼容多/未闭合代码块、改用 `raw_decode` 逐对象扫描并容错尾逗号与字符串内未转义英文引号；按 `expected_keys` 过滤无关示例 JSON；user prompt 补入精简 JSON 格式兜底（兼容吞掉 `system` 提示词的中转）；失败日志附带单行安全截断诊断摘要
+- **推送异常可观测性**：`_push` 捕获异常时记录 `type(exc).__name__`、`%r` 与目标 `umo`，并对 `ApiNotAvailable` 给出断连/缺少 `self_id` 路由的明确提示
+
+## 0.14.4 — 2026-10-28
+
+### 可观测性
+
+- `/bili_status` 新增 B站私信与主动分享状态：显示 `dm_mode` 通道、今日已发私信数/上限/剩余额度，以及主动分享投递通道
+- WebUI 状态页“通知渠道”显示 B站私信今日配额；状态接口新增 `dm_shared_today` / `dm_remaining_today`
+- 状态查询中的登录名保存改用 `update_state()`，避免覆盖查询期间写入的评论额度
+- 补充状态接口和 `/bili_status` 输出测试
+
 ## 0.14.3 — 2026-10-26
 
 ### 优化

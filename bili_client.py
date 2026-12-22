@@ -45,6 +45,8 @@ PASSPORT_POLL = (
 FINGER_SPI = "https://api.bilibili.com/x/frontend/finger/spi"
 
 RISK_CODES = {-412, -352, -509, 412}
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+MAX_VIDEO_REDIRECTS = 5
 
 QR_STATE_TEXT = {
     "waiting": "等待扫码",
@@ -211,8 +213,11 @@ class BiliClient:
             raise NotLoggedInError("未登录：本地没有 SESSDATA")
         return await self._read_with_backoff(lambda: user.get_self_info(credential=cred))
 
-    def _session(self) -> aiohttp.ClientSession:
-        return aiohttp.ClientSession(headers=HEADERS, proxy=self.proxy or None)
+    def _session(self, *, cookie_jar=None) -> aiohttp.ClientSession:
+        kwargs: dict = {"headers": HEADERS, "proxy": self.proxy or None}
+        if cookie_jar is not None:
+            kwargs["cookie_jar"] = cookie_jar
+        return aiohttp.ClientSession(**kwargs)
 
     # ---------------- 扫码登录（passport 直连，凭证从 Set-Cookie 取） ----------------
     async def qr_start(self) -> Path:
@@ -580,38 +585,58 @@ class BiliClient:
         tmp_dir = self.store.data_dir / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         target = tmp_dir / f"vision-{item['bvid']}-{uuid.uuid4().hex[:10]}.mp4"
-        headers = dict(HEADERS)
-        headers["Referer"] = f"https://www.bilibili.com/video/{item['bvid']}"
-        headers["Range"] = f"bytes=0-{max_bytes - 1}"
+        headers = {
+            "User-Agent": UA,
+            "Referer": f"https://www.bilibili.com/video/{item['bvid']}",
+            "Range": f"bytes=0-{max_bytes - 1}",
+        }
         self._bump()
         written = 0
         try:
-            async with self._session() as session:
-                async with session.get(
-                    stream["url"],
-                    headers=headers,
-                    allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=120),
-                ) as resp:
-                    if resp.status not in (200, 206):
-                        raise BiliError(f"下载视频流失败：HTTP {resp.status}")
-                    with target.open("wb") as handle:
-                        async for chunk in resp.content.iter_chunked(256 * 1024):
-                            if not chunk:
-                                continue
-                            remain = max_bytes - written
-                            if remain <= 0:
-                                break
-                            handle.write(chunk[:remain])
-                            written += min(len(chunk), remain)
-                            if written >= max_bytes:
-                                break
+            async with self._session(cookie_jar=aiohttp.DummyCookieJar()) as session:
+                current_url = stream["url"]
+                for hop in range(MAX_VIDEO_REDIRECTS + 1):
+                    async with session.get(
+                        current_url,
+                        headers=headers,
+                        allow_redirects=False,
+                        timeout=aiohttp.ClientTimeout(total=120),
+                    ) as resp:
+                        if resp.status in REDIRECT_STATUSES:
+                            if hop >= MAX_VIDEO_REDIRECTS:
+                                raise BiliError("下载视频流失败：重定向次数过多")
+                            location = str(resp.headers.get("Location") or "").strip()
+                            if not location:
+                                raise BiliError(
+                                    f"下载视频流失败：HTTP {resp.status} 缺少 Location"
+                                )
+                            next_url = urllib.parse.urljoin(current_url, location)
+                            if not vision.is_safe_media_url(next_url):
+                                raise BiliError("下载视频流失败：重定向目标不安全")
+                            current_url = next_url
+                            continue
+                        if resp.status not in (200, 206):
+                            raise BiliError(f"下载视频流失败：HTTP {resp.status}")
+                        with target.open("wb") as handle:
+                            async for chunk in resp.content.iter_chunked(256 * 1024):
+                                if not chunk:
+                                    continue
+                                remain = max_bytes - written
+                                if remain <= 0:
+                                    break
+                                handle.write(chunk[:remain])
+                                written += min(len(chunk), remain)
+                                if written >= max_bytes:
+                                    break
+                        break
         except BiliError:
             target.unlink(missing_ok=True)
             raise
         except Exception as exc:  # noqa: BLE001
             target.unlink(missing_ok=True)
-            raise BiliError(f"下载视频流失败：{exc}") from exc
+            detail = str(exc).strip()
+            msg = f"{type(exc).__name__}: {detail}" if detail else repr(exc)
+            raise BiliError(f"下载视频流失败：{msg}") from exc
         if written < 64 * 1024:
             target.unlink(missing_ok=True)
             raise BiliError("下载的视频片段过小")

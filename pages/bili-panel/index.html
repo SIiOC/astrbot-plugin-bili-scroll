@@ -527,7 +527,11 @@
           $("pushText").textContent = s.has_push_session ? "已登记" : "未登记";
           const channel = [];
           if (s.push_qq) channel.push("聊天");
-          if (s.dm_mode === "only" || s.dm_mode === "both") channel.push("B站私信");
+          if (s.dm_mode === "only" || s.dm_mode === "both") {
+            channel.push(
+              "B站私信 " + (s.dm_shared_today || 0) + "/" + (s.dm_share_daily_limit || 10)
+            );
+          }
           if (s.auto_comment) channel.push("B站评论@" + (s.mention_name ? " " + s.mention_name : ""));
           $("channelText").textContent = channel.join(" + ") || "仅本地日报";
           $("lastRunText").textContent = s.last_run || "从未";

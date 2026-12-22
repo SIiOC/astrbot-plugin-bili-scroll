@@ -183,10 +183,11 @@ def apply_config_updates(plugin, payload: dict) -> dict:
                 issues.append("no_subtitle_policy: 只能是 skip / summary / comments / vision")
                 continue
             if key == "run_at":
-                matched = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
-                if not matched or int(matched.group(1)) > 23 or int(matched.group(2)) > 59:
-                    issues.append("run_at: 格式应为 HH:MM（00:00–23:59）")
+                slots = logic.parse_run_slots(text)
+                if not slots or len(slots) > 6:
+                    issues.append("run_at: 格式应为 HH:MM（00:00–23:59），多个时间用逗号分隔（最多 6 个）")
                     continue
+                text = ", ".join(f"{hour:02d}:{minute:02d}" for hour, minute in slots)
             cfg[key] = text
             applied.append(key)
             continue
@@ -245,17 +246,24 @@ class BiliScrollWebAPI:
         plugin = self.plugin
         if not bool(plugin._cfg("auto_run", False)):
             return "关"
-        parsed = plugin._parse_hhmm(str(plugin._cfg("run_at", "22:00")))
-        if not parsed:
+        slots = logic.parse_run_slots(str(plugin._cfg("run_at", "22:00")))
+        if not slots:
             return "时间格式无效"
-        hour, minute = parsed
         now = datetime.now()
-        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        target = None
         day = "今天"
-        if target <= now:
-            target += timedelta(days=1)
+        for hour, minute in slots:
+            candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if candidate > now:
+                target = candidate
+                break
+        if target is None:
+            hour, minute = slots[0]
+            target = now.replace(
+                hour=hour, minute=minute, second=0, microsecond=0
+            ) + timedelta(days=1)
             day = "明天"
-        text = f"{day} {hour:02d}:{minute:02d}"
+        text = f"{day} {target.hour:02d}:{target.minute:02d}"
         if bool(plugin._cfg("peak_valley", False)) and not plugin._in_valley(target):
             text += "（谷时窗限制）"
         return text
@@ -282,10 +290,11 @@ class BiliScrollWebAPI:
 
     def _save_login_name(self, name: str) -> None:
         try:
-            state = self.plugin.store.load_state()
-            state["login_name"] = str(name or "")
-            state["login_name_ts"] = int(time.time())
-            self.plugin.store.save_state(state)
+            self.plugin.store.update_state(
+                lambda state: state.update(
+                    {"login_name": str(name or ""), "login_name_ts": int(time.time())}
+                )
+            )
         except Exception:  # noqa: BLE001
             pass
 
@@ -330,6 +339,10 @@ class BiliScrollWebAPI:
                 last_sent = str(sent_entries[-1].get("time") or "")
         except Exception:  # noqa: BLE001
             pass
+        dm_daily = plugin._cfg_int("dm_share_daily_limit", 10, minimum=1)
+        dm_shared = (state.get("dm_shared") or {}).get(today) or []
+        dm_sent_today = len([item for item in dm_shared if str(item).strip()])
+        dm_remaining = max(0, dm_daily - dm_sent_today)
         return {
             "logged_in": logged_in,
             "user_name": name,
@@ -363,6 +376,8 @@ class BiliScrollWebAPI:
             "dm_share_interval": plugin._cfg_int("dm_share_interval", 5, minimum=2),
             "dm_uid": plugin._cfg_int("dm_uid", 0),
             "dm_text_limit": plugin._cfg_int("dm_text_limit", 500, minimum=100),
+            "dm_shared_today": dm_sent_today,
+            "dm_remaining_today": dm_remaining,
             "sent_today": sent_today,
             "last_sent": last_sent,
             "inject_sent_context": bool(plugin._cfg("inject_sent_context", True)),
@@ -386,6 +401,7 @@ class BiliScrollWebAPI:
                 (state.get("proactive_shares") or {}).get(today, 0)
             ),
             "proactive_last_share": float(state.get("proactive_last_ts") or 0),
+            "proactive_next_ts": float(state.get("proactive_next_ts") or 0),
             "rounds_today": plugin._counter("rounds"),
             "rounds_per_day": plugin._cfg_int("rounds_per_day", 12),
             "llm_calls_today": plugin._counter("llm_calls"),

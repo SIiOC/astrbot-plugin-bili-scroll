@@ -7,10 +7,18 @@ from __future__ import annotations
 
 import difflib
 import json
+import random
 import re
 
 _EM_TAG_RE = re.compile(r"</?em[^>]*>")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_JSON_OPEN_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]+)$", re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"<think(?:ing)?>[\s\S]*?</think(?:ing)?>", re.IGNORECASE)
+_THINK_OPEN_TAG_RE = re.compile(r"<think(?:ing)?>[\s\S]*$", re.IGNORECASE)
+_TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
+_AFTER_VALUE_COMMA_RE = re.compile(r',\s*(?:"(?:\\.|[^"\\])*"\s*:|[}\]])')
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 _BV_LINE_RE = re.compile(r"^###\s*BV([0-9A-Za-z]{10})\b")
 _BV_ANY_RE = re.compile(r"BV[0-9A-Za-z]{10}")
 
@@ -180,28 +188,164 @@ def subtitle_text_from_body(body) -> str:
     return "\n".join(lines).strip()
 
 
+def _strip_thinking(text: str) -> str:
+    cleaned = _THINK_TAG_RE.sub("", text)
+    cleaned = _THINK_OPEN_TAG_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _escape_inner_quotes(raw: str) -> str:
+    """修复模型在 JSON 字符串值里直接写未转义英文双引号的常见错误。"""
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if in_string and ch == "\\":
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            if not in_string:
+                in_string = True
+                out.append(ch)
+            else:
+                rest = raw[idx + 1 :].lstrip()
+                if (
+                    not rest
+                    or rest[0] in (":", "}", "]")
+                    or (rest[0] == "," and bool(_AFTER_VALUE_COMMA_RE.match(rest)))
+                ):
+                    in_string = False
+                    out.append(ch)
+                else:
+                    out.append('\\"')
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _scan_json_objects(decoder: json.JSONDecoder, text: str):
+    pos = 0
+    while True:
+        start = text.find("{", pos)
+        if start == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except (ValueError, TypeError):
+            pos = start + 1
+            continue
+        if isinstance(obj, dict):
+            yield obj
+            pos = max(end, start + 1)
+        else:
+            pos = start + 1
+
+
+def _decode_json_objects(text: str):
+    """按出现顺序从文本中解码所有合法 JSON 对象；必要时做轻量语法容错。"""
+    decoder = json.JSONDecoder(strict=False)
+    found = False
+    for obj in _scan_json_objects(decoder, text):
+        found = True
+        yield obj
+    if found:
+        return
+    # 严格扫描无结果时，先去尾逗号再逐个 `{` 扫描；最后尝试修复字符串内未转义英文引号
+    no_trailing = _TRAILING_COMMA_RE.sub(r"\1", text)
+    if no_trailing != text:
+        for obj in _scan_json_objects(decoder, no_trailing):
+            found = True
+            yield obj
+        if found:
+            return
+    pos = 0
+    while True:
+        start = no_trailing.find("{", pos)
+        if start == -1:
+            break
+        fixed = _escape_inner_quotes(no_trailing[start:])
+        try:
+            obj, _end = decoder.raw_decode(fixed, 0)
+        except (ValueError, TypeError):
+            pos = start + 1
+            continue
+        if isinstance(obj, dict):
+            yield obj
+            return
+        pos = start + 1
+
+
 def _iter_json_candidates(text: str):
-    match = _JSON_FENCE_RE.search(text)
-    if match:
-        yield match.group(1).strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        yield text[start : end + 1]
+    cleaned = _strip_thinking(text)
+    if not cleaned:
+        return
+    fenced_found = False
+    for match in _JSON_FENCE_RE.finditer(cleaned):
+        fenced_found = True
+        chunk = match.group(1).strip()
+        if chunk:
+            yield chunk
+    if not fenced_found:
+        open_match = _JSON_OPEN_FENCE_RE.search(cleaned)
+        if open_match:
+            chunk = open_match.group(1).strip()
+            if chunk:
+                yield chunk
+    yield cleaned
 
 
-def extract_json(text: str) -> dict | None:
-    """从模型输出里抠出第一个合法 JSON 对象（容忍 ```json 代码块）。"""
+def extract_json(
+    text: str, *, expected_keys: tuple[str, ...] | None = None
+) -> dict | None:
+    """从模型输出里抠出合法 JSON 对象（容忍代码块、think 标签、前后说明与常见小错误）。"""
     if not text:
         return None
     for candidate in _iter_json_candidates(str(text)):
-        try:
-            data = json.loads(candidate)
-        except (ValueError, TypeError):
-            continue
-        if isinstance(data, dict):
+        for data in _decode_json_objects(candidate):
+            if expected_keys and not any(key in data for key in expected_keys):
+                continue
             return data
     return None
+
+
+def summarize_json_failure(
+    text: str,
+    *,
+    expected_keys: tuple[str, ...] | None = None,
+    max_chars: int = 120,
+) -> str:
+    """为 JSON 解析失败生成单行、截断的安全诊断说明（方便日志排障）。"""
+    raw = str(text or "")
+    stripped = raw.strip()
+    if not stripped:
+        return "模型未返回合法 JSON（空响应）"
+    cleaned = _strip_thinking(stripped)
+    if not cleaned:
+        reason = "仅含思考内容，缺少正文 JSON"
+    else:
+        any_dict = extract_json(stripped)
+        if any_dict is not None and expected_keys:
+            keys = ",".join(sorted(str(k) for k in any_dict.keys())[:6])
+            reason = f"返回 JSON 缺少必要字段（实际键：{keys or '空'}）"
+        elif (
+            ("{" in cleaned and "}" not in cleaned)
+            or cleaned.count("{") > cleaned.count("}")
+            or (cleaned.count("```") % 2 == 1)
+        ):
+            reason = "响应疑似截断"
+        else:
+            reason = "未包含合法 JSON 对象"
+    preview_src = cleaned or stripped
+    preview = " ".join(_CTRL_CHARS_RE.sub(" ", preview_src).split())
+    limit = max(20, int(max_chars or 120))
+    if len(preview) > limit:
+        preview = preview[:limit].rstrip() + "…"
+    return f"模型未返回合法 JSON（{reason}，len={len(stripped)}，摘要：{preview}）"
 
 
 def render_verdict(data: dict | None, fallback_reason: str = "", *, ok: bool = True) -> dict:
@@ -472,7 +616,9 @@ def build_judge_prompt(
         f"字幕原文（截断）：\n{subtitle[:6000] or '（无）'}\n\n"
         f"画面描述（抽帧）：\n{visual[:1200] or '（无）'}\n\n"
         f"评论区节选：\n{comment_block}\n\n"
-        "请按系统提示的 JSON 格式给出判断。"
+        '请只输出一个 JSON 对象，不要输出其它文字，格式：'
+        '{"quality": 0-100的整数, "worth": true/false, '
+        '"reason": "两三句理由", "one_liner": "不超过40字的一句话"}'
     )
     return DEFAULT_JUDGE_SYSTEM, user
 
@@ -1055,3 +1201,66 @@ def render_sent_history(entries: list[dict]) -> str:
             if item.get("url"):
                 lines.append(f"    {item.get('bvid', '')} {item.get('url')}")
     return "\n".join(lines)
+
+
+# ---------------- 拟人刷视频节奏与多时段调度 ----------------
+def parse_run_slots(raw: str) -> list[tuple[int, int]]:
+    """解析 run_at（支持单个 HH:MM 或逗号分隔的多个 HH:MM），任一项非法则返回空列表。"""
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    tokens = [tok.strip() for tok in re.split(r"[,，;；]+", text) if tok.strip()]
+    if not tokens:
+        return []
+    slots: set[tuple[int, int]] = set()
+    for token in tokens:
+        matched = _HHMM_RE.fullmatch(token)
+        if not matched:
+            return []
+        hour, minute = int(matched.group(1)), int(matched.group(2))
+        if hour > 23 or minute > 59:
+            return []
+        slots.add((hour, minute))
+    return sorted(slots)
+
+
+def proactive_time_factor(hour: int) -> float:
+    """不同时段的刷视频间隔倍率：午休/晚间略密，上午/下午略稀，深夜最稀。"""
+    h = int(hour) % 24
+    if 19 <= h <= 23:
+        return 0.85
+    if 12 <= h <= 13:
+        return 0.95
+    if 14 <= h <= 18:
+        return 1.20
+    if 8 <= h <= 11:
+        return 1.35
+    return 1.50
+
+
+def next_proactive_delay_seconds(
+    base_gap_minutes: int,
+    now_hour: int,
+    *,
+    shared: bool,
+    rng: float | None = None,
+) -> int:
+    """计算下一次主动刷的拟人冷却秒数（含时段权重 + 随机抖动；空刷也会休息）。"""
+    u = random.random() if rng is None else max(0.0, min(1.0, float(rng)))
+    base_min = max(0, int(base_gap_minutes or 0))
+    factor = proactive_time_factor(now_hour)
+    if shared:
+        if base_min <= 0:
+            return 0
+        # 绝不短于配置的最小间隔，同时加入 1.0x~1.6x 抖动与时段权重
+        jittered = base_min * factor * (1.0 + 0.6 * u)
+        upper = max(base_min * 2.2, base_min + 120.0)
+        minutes = max(float(base_min), min(upper, jittered))
+        return int(round(minutes * 60))
+    # 没挑到合适视频（空刷）也歇一阵，避免每分钟连打 B 站
+    if base_min <= 0:
+        minutes = 15.0 + 15.0 * u
+    else:
+        empty_base = min(max(25.0, base_min * 0.4), 60.0)
+        minutes = max(20.0, min(90.0, empty_base * factor * (0.85 + 0.45 * u)))
+    return int(round(minutes * 60))

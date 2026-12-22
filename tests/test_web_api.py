@@ -176,6 +176,16 @@ class WebApiTestCase(unittest.TestCase):
         self.assertEqual(status["llm_calls_today"], 0)
         self.assertEqual(status["llm_budget_per_day"], 200)
 
+    def test_status_reports_dm_quota(self):
+        today = datetime.now().strftime("%Y-%m-%d")
+        self.plugin.cfg["dm_mode"] = "both"
+        self.plugin.cfg["dm_share_daily_limit"] = 10
+        self.store.save_state({"dm_shared": {today: ["BV1", "BV2", "BV3"]}})
+        status = asyncio.run(self.api.get_status())
+        self.assertEqual(status["dm_mode"], "both")
+        self.assertEqual(status["dm_shared_today"], 3)
+        self.assertEqual(status["dm_remaining_today"], 7)
+
     def test_login_start_and_poll(self):
         png = Path(self._tmp.name) / "qr.png"
         png.write_bytes(b"\x89PNG-fake")
@@ -480,6 +490,19 @@ class WebApiTestCase(unittest.TestCase):
         result = web_api.apply_config_updates(self.plugin, {"mix_recommend_pct": 120})
         self.assertFalse(result["ok"])
         self.assertIn("mix_recommend_pct", " ".join(result["issues"]))
+
+    def test_apply_config_accepts_multi_slot_run_at(self):
+        result = web_api.apply_config_updates(
+            self.plugin, {"run_at": "21:30，12:30"}
+        )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.plugin.cfg["run_at"], "12:30, 21:30")
+        self.plugin.cfg["auto_run"] = True
+        next_text = self.api._next_run_text()
+        self.assertTrue(
+            "12:30" in next_text or "21:30" in next_text,
+            f"unexpected next_run text: {next_text}",
+        )
 
 
 if __name__ == "__main__":

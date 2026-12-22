@@ -107,6 +107,66 @@ class TestJudge(unittest.TestCase):
     def test_extract_json_invalid(self):
         self.assertIsNone(logic.extract_json("没有 JSON"))
         self.assertIsNone(logic.extract_json(""))
+        self.assertIsNone(logic.extract_json("<think>正在思考 {\"quality\": 90}</think>"))
+        self.assertIsNone(logic.extract_json("<think>未闭合的思考 {\"quality\": 90}"))
+
+    def test_extract_json_robust_formats(self):
+        # 1. think / thinking 标签里有草稿 JSON，正文有最终 JSON
+        with_think = (
+            '<think>先想想 {"quality": 50, "worth": false}</think>\n'
+            '结论如下：\n```json\n{"quality": 82, "worth": true, "reason": "实操扎实", "one_liner": "值得看"}\n```\n祝观看愉快 {完}'
+        )
+        parsed = logic.extract_json(with_think, expected_keys=("quality", "worth"))
+        self.assertEqual(parsed["quality"], 82)
+        self.assertTrue(parsed["worth"])
+
+        # 2. 多个代码块 + 未闭合代码块
+        multi_fence = '```\nnot json\n```\n```json\n{"quality": 70, "worth": true}\n```'
+        self.assertEqual(logic.extract_json(multi_fence)["quality"], 70)
+        open_fence = '```json\n{"quality": 66, "worth": true, "reason": "ok", "one_liner": "ok"}'
+        self.assertEqual(logic.extract_json(open_fence)["quality"], 66)
+
+        # 3. 前后说明文本包含花括号与尾逗号
+        wrapped = '注意 {背景说明}，结果是 {"quality": 75, "worth": true, "reason": "好",} 以上 {结束}。'
+        self.assertEqual(logic.extract_json(wrapped)["quality"], 75)
+
+        # 4. 字符串值内含未转义英文双引号（真实日志 glm-5.4 回归用例）
+        unescaped = (
+            '{"quality": 32, "worth": false, '
+            '"reason": "这是借"情感咨询师"之口输出的内容（如"做情感咨询45年"这类说法），信息密度低。", '
+            '"one_liner": "通篇主观臆断，不建议看。"}'
+        )
+        repaired = logic.extract_json(unescaped, expected_keys=("quality", "worth"))
+        self.assertIsNotNone(repaired)
+        self.assertEqual(repaired["quality"], 32)
+        self.assertFalse(repaired["worth"])
+        self.assertIn("情感咨询师", repaired["reason"])
+
+        # 5. 无关示例 JSON 在指定 expected_keys 时不应误判为有效判断结果
+        unrelated = '请补充 Schema，例如 {"has_ad": true, "brand": "xxx", "reason": "..."}'
+        self.assertIsNone(logic.extract_json(unrelated, expected_keys=("quality", "worth")))
+
+    def test_summarize_json_failure(self):
+        self.assertIn("空响应", logic.summarize_json_failure("   "))
+        self.assertIn(
+            "仅含思考内容",
+            logic.summarize_json_failure("<thinking>还在想...</thinking>"),
+        )
+        self.assertIn(
+            "疑似截断",
+            logic.summarize_json_failure('{"quality": 80, "worth": true, "reason": "截断'),
+        )
+        self.assertIn(
+            "缺少必要字段",
+            logic.summarize_json_failure(
+                '示例：{"has_ad": true}', expected_keys=("quality", "worth")
+            ),
+        )
+        summary = logic.summarize_json_failure("第一行\n第二行\t" + "长" * 200, max_chars=40)
+        self.assertIn("模型未返回合法 JSON", summary)
+        self.assertNotIn("\n", summary)
+        self.assertNotIn("\t", summary)
+        self.assertIn("…", summary)
 
     def test_render_verdict(self):
         verdict = logic.render_verdict({"worth": True, "reason": "有实操", "one_liner": "值得"})
@@ -143,6 +203,8 @@ class TestJudge(unittest.TestCase):
             ["观众：好看"],
         )
         self.assertIn("JSON", system)
+        self.assertIn("JSON", user)
+        self.assertIn("quality", user)
         self.assertIn("字幕内容", user)
         self.assertIn("标题", user)
 
@@ -602,6 +664,33 @@ class TestNaturalLanguageTrigger(unittest.TestCase):
         self.assertIn("分享", system)
         self.assertIn("@ 对方", system)
         self.assertNotIn("留一条公开评论", system)
+
+    def test_parse_run_slots(self):
+        self.assertEqual(logic.parse_run_slots("22:00"), [(22, 0)])
+        self.assertEqual(
+            logic.parse_run_slots("21:30, 12:30，12:30"),
+            [(12, 30), (21, 30)],
+        )
+        self.assertEqual(logic.parse_run_slots("25:00"), [])
+        self.assertEqual(logic.parse_run_slots("12:30, bad"), [])
+        self.assertEqual(logic.parse_run_slots(""), [])
+
+    def test_proactive_human_pacing(self):
+        # 晚间比上午间隔短，但绝不短于最小间隔
+        morning = logic.next_proactive_delay_seconds(90, 9, shared=True, rng=0.5)
+        evening = logic.next_proactive_delay_seconds(90, 21, shared=True, rng=0.5)
+        self.assertGreaterEqual(evening, 90 * 60)
+        self.assertGreater(morning, evening)
+        # 0 分钟间隔下分享不设硬延迟，但空刷仍会歇 15~30 分钟防连打
+        self.assertEqual(
+            logic.next_proactive_delay_seconds(0, 20, shared=True, rng=0.5), 0
+        )
+        empty_zero = logic.next_proactive_delay_seconds(0, 20, shared=False, rng=0.5)
+        self.assertGreaterEqual(empty_zero, 15 * 60)
+        self.assertLessEqual(empty_zero, 30 * 60)
+        empty_normal = logic.next_proactive_delay_seconds(90, 15, shared=False, rng=0.5)
+        self.assertGreaterEqual(empty_normal, 20 * 60)
+        self.assertLessEqual(empty_normal, 90 * 60)
 
 
 if __name__ == "__main__":
