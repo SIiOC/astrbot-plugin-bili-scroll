@@ -299,7 +299,7 @@ class WebApiTestCase(unittest.TestCase):
         page = (
             Path(__file__).resolve().parents[1] / "pages" / "bili-panel" / "index.html"
         ).read_text(encoding="utf-8")
-        for marker in ("class=\"hero\"", "quotaBar", "llmBar", "roundBar", "btnHistory", "reportBody", "最近发送", "overviewText", "btnSaveConfig", "kwRows", "btnAddKeyword", "cfgMixKeywords", "mixBar"):
+        for marker in ("class=\"hero\"", "quotaBar", "llmBar", "roundBar", "btnHistory", "reportBody", "最近发送", "overviewText", "btnSaveConfig", "kwRows", "btnAddKeyword", "cfgMixKeywords", "mixBar", "cfgMinQuality", "cfgMinPlay", "cfgMinUpFollowers", "cfgChatPushStyle", "cfgChatNoticeHint", "cfgProactiveNotifyChat"):
             self.assertIn(marker, page)
 
     # ---------- v0.5.1 审查修复 ----------
@@ -503,6 +503,34 @@ class WebApiTestCase(unittest.TestCase):
             "12:30" in next_text or "21:30" in next_text,
             f"unexpected next_run text: {next_text}",
         )
+
+    def test_apply_config_quality_and_persona_chat_fields(self):
+        ok = web_api.apply_config_updates(
+            self.plugin,
+            {
+                "min_quality": 60,
+                "min_play": 3000,
+                "min_up_followers": 250000,
+                "chat_push_style": "persona",
+                "chat_notice_hint": "随性一点",
+                "proactive_notify_chat": True,
+            },
+        )
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual(self.plugin.cfg["min_quality"], 60)
+        self.assertEqual(self.plugin.cfg["min_play"], 3000)
+        self.assertEqual(self.plugin.cfg["min_up_followers"], 250000)
+        self.assertEqual(self.plugin.cfg["chat_push_style"], "persona")
+        self.assertEqual(self.plugin.cfg["chat_notice_hint"], "随性一点")
+        self.assertTrue(self.plugin.cfg["proactive_notify_chat"])
+
+        bad = web_api.apply_config_updates(
+            self.plugin, {"chat_push_style": "invalid", "min_quality": 150}
+        )
+        self.assertFalse(bad["ok"])
+        joined = " ".join(bad["issues"])
+        self.assertIn("chat_push_style", joined)
+        self.assertIn("min_quality", joined)
 
 
 if __name__ == "__main__":

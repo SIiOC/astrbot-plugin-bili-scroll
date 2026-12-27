@@ -40,6 +40,12 @@
     "default": "comment",
     "hint": "comment=公开评论 @ 主人（默认，需 auto_comment=true 和 mention_name）；dm=只发 B站私信（需 dm_uid）；both=先发 B站私信，再尝试公开评论。公开评论仍受防滥用限制。"
   },
+  "proactive_notify_chat": {
+    "description": "主动私信后在聊天顺口提一句",
+    "type": "bool",
+    "default": false,
+    "hint": "打开后，平时主动刷到视频并发完 B 站私信时，会用当前会话人设在聊天里发一句简短提醒（不附链接和完整标题）。关闭则只发 B 站私信、不额外打扰聊天。"
+  },
   "proactive_idle_minutes": {
     "description": "会话沉寂多少分钟后才刷",
     "type": "int",
@@ -154,7 +160,25 @@
     "description": "入选分数线",
     "type": "int",
     "default": 65,
-    "hint": "0–100，默认 65。加权分达到这个值才会被挑中。默认下关键词命中的视频只要质量不低于约 17 分就会入选；推荐流需要更高画面/内容质量。"
+    "hint": "0–100，默认 65。加权分达到这个值且通过下面的最低内容质量底线才会被挑中。"
+  },
+  "min_quality": {
+    "description": "内容质量硬底线",
+    "type": "int",
+    "default": 55,
+    "hint": "0–100，默认 55（0 = 关闭硬底线）。模型给出的内容/画面本身质量低于该分一律淘汰，即使命中关键词也不会入选——用于拦截标题党、糊画质录屏、搬运和纯引流等水视频。"
+  },
+  "min_play": {
+    "description": "关键词搜索最低播放量",
+    "type": "int",
+    "default": 1000,
+    "hint": "过滤掉播放量低于该值的刚发水视频/直播录屏/引流号；0 = 不限。热舞/cos/美食等标签建议 1000–5000。"
+  },
+  "min_up_followers": {
+    "description": "UP 主最低粉丝量",
+    "type": "int",
+    "default": 0,
+    "hint": "只看粉丝数达到该值的 UP 主视频（在读字幕、抽帧与调模型之前直接过滤，零额外请求）；0 = 不限。例如填 250000 表示只看 25 万粉以上的成熟 UP 主。"
   },
   "days": {
     "description": "只看最近几天",
@@ -246,10 +270,26 @@
     "hint": "⚠️ 会以登录的 B 站账号（通常是 bot 小号）在别人视频下发公开评论并 @ 你。默认关闭；新号可能有等级/风控限制，建议先手动试一条。"
   },
   "push_qq": {
-    "description": "日报推送到聊天平台",
+    "description": "分享通知推送到聊天平台",
     "type": "bool",
     "default": true,
-    "hint": "关掉后不再往 QQ/聊天主动推送日报（错误提示也一并静默，只写日志）；通知改由「B站评论 @」或私信完成。想让 bot 只在 B 站留痕时关掉。"
+    "hint": "关掉后不再往 QQ/聊天主动推送消息（错误提示也一并静默，只写日志）；通知改由「B站评论 @」或私信完成。想让 bot 只在 B 站留痕时关掉。"
+  },
+  "chat_push_style": {
+    "description": "聊天推送风格",
+    "type": "string",
+    "options": [
+      "persona",
+      "markdown"
+    ],
+    "default": "persona",
+    "hint": "persona=用当前会话人设发一句简短自然的主动消息，只提最出彩的 1–2 个亮点，不贴链接、不抄完整标题、不发长日志（本地仍保存完整 Markdown 档案）；markdown=把完整 Markdown 日报直接切段推送（旧行为）。"
+  },
+  "chat_notice_hint": {
+    "description": "人设分享消息附加口吻要求",
+    "type": "string",
+    "default": "",
+    "hint": "可选，仅 chat_push_style=persona 时生效。例如「简短随性一点」「像平时唠嗑一样」。留空则完全按当前会话人设自然发挥。"
   },
   "mention_name": {
     "description": "要 @ 的 B 站昵称（你自己主号）",

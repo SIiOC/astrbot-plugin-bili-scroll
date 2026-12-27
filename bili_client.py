@@ -400,11 +400,13 @@ class BiliClient:
         days: int = 7,
         limit: int = 24,
         weights: list[int] | None = None,
+        min_play: int = 0,
     ) -> list[dict]:
         """按关键词搜索。
 
         weights 为空时保持旧行为（顺序累加、凑够 limit 即停）；
         传了权重则取齐每个关键词的结果，按权重分配配额后轮转合并。
+        min_play > 0 时会过滤播放量不足的低质/刚发水视频。
         """
         now_ts = int(time.time())
         if not weights:
@@ -423,7 +425,8 @@ class BiliClient:
                     raise BiliError(f"搜索「{keyword}」失败：{exc}") from exc
                 items = [logic.normalize_search_item(item) for item in (raw.get("result") or [])]
                 items = [item for item in items if item]
-                found.extend(logic.filter_recent(items, days, now_ts))
+                items = logic.filter_recent(items, days, now_ts)
+                found.extend(logic.filter_min_play(items, min_play))
                 await asyncio.sleep(0.6)
                 if len(found) >= limit:
                     break
@@ -443,9 +446,10 @@ class BiliClient:
             except Exception as exc:  # noqa: BLE001
                 raise BiliError(f"搜索「{keyword}」失败：{exc}") from exc
             items = [logic.normalize_search_item(item) for item in (raw.get("result") or [])]
-            pools[keyword] = logic.filter_recent(
+            recent = logic.filter_recent(
                 [item for item in items if item], days, now_ts
             )
+            pools[keyword] = logic.filter_min_play(recent, min_play)
             await asyncio.sleep(0.6)
         full_weights = [
             int(weights[i]) if i < len(weights) else 1 for i in range(len(keywords))
@@ -482,28 +486,24 @@ class BiliClient:
         if isinstance(cached, dict):
             return dict(cached)
         vid = video.Video(bvid=item["bvid"], credential=self.credential)
-        try:
-            info = await self._read_with_backoff(lambda: vid.get_info())
-        except Exception as exc:  # noqa: BLE001
-            raise BiliError(f"读取视频信息失败（{item['bvid']}）：{exc}") from exc
-        detail = dict(item)
-        detail["aid"] = int(info.get("aid") or item.get("aid") or 0) or None
-        cid = info.get("cid") or item.get("cid")
-        if not cid:
-            pages = info.get("pages") or []
-            if pages and isinstance(pages[0], dict):
-                cid = pages[0].get("cid")  # 多 P 视频顶层 cid 可能缺
-        detail["cid"] = int(cid) if cid else None
-        detail["title"] = str(info.get("title") or item.get("title") or "")
-        detail["cover"] = str(info.get("pic") or item.get("cover") or "")
-        detail["up"] = str((info.get("owner") or {}).get("name") or item.get("up") or "")
-        detail["up_uid"] = str((info.get("owner") or {}).get("mid") or item.get("up_uid") or "")
-        desc = str(info.get("desc") or "").strip()
-        if desc:
-            detail["desc"] = desc[:1000]
-        detail["duration"] = int(info.get("duration") or item.get("duration") or 0)
-        detail["pubdate"] = int(info.get("pubdate") or item.get("pubdate") or 0)
-        detail["play"] = int(((info.get("stat") or {}).get("view")) or item.get("play") or 0)
+        raw: dict | None = None
+        if hasattr(vid, "get_detail"):
+            try:
+                candidate = await self._read_with_backoff(lambda: vid.get_detail())
+                if isinstance(candidate, dict) and isinstance(candidate.get("View"), dict):
+                    raw = candidate
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug(
+                    "读取视频详情（含 UP 粉丝）失败，回退基础信息（%s）：%s",
+                    item.get("bvid"),
+                    exc,
+                )
+        if raw is None:
+            try:
+                raw = await self._read_with_backoff(lambda: vid.get_info())
+            except Exception as exc:  # noqa: BLE001
+                raise BiliError(f"读取视频信息失败（{item['bvid']}）：{exc}") from exc
+        detail = logic.extract_video_detail(item, raw)
         self._cache_set(cache_key, detail)
         return detail
 

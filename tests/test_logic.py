@@ -692,6 +692,140 @@ class TestNaturalLanguageTrigger(unittest.TestCase):
         self.assertGreaterEqual(empty_normal, 20 * 60)
         self.assertLessEqual(empty_normal, 90 * 60)
 
+    def test_min_quality_and_play_filtering_and_ranking(self):
+        items = [
+            {"bvid": "BV1", "play": 300, "quality": 35, "score": 74},
+            {"bvid": "BV2", "play": 5000, "quality": 82, "score": 88},
+            {"bvid": "BV3", "play": 1200, "quality": 90, "score": 80},
+        ]
+        filtered = logic.filter_min_play(items, 1000)
+        self.assertEqual([x["bvid"] for x in filtered], ["BV2", "BV3"])
+        self.assertEqual(len(logic.filter_min_play(items, 0)), 3)
+
+        # 硬质量底线：综合分 74 >= 65 但 quality=35 < 55，必须被拦截
+        self.assertFalse(logic.is_worth_picking(74, 65, 35, 55))
+        self.assertTrue(logic.is_worth_picking(74, 65, 35, 0))
+        self.assertTrue(logic.is_worth_picking(74, 65, 60, 55))
+        self.assertFalse(logic.is_worth_picking(60, 65, 80, 55))
+
+        ranked = logic.rank_picked(items)
+        self.assertEqual([x["bvid"] for x in ranked], ["BV3", "BV2", "BV1"])
+
+    def test_chat_notice_prompt_and_clean(self):
+        items = [
+            {
+                "bvid": "BV1UnSxztE3B",
+                "title": "沈腾·斯内普与魁地奇比赛",
+                "up": "岩罗Crv",
+                "one_liner": "沈腾版斯内普乱入魁地奇，笑点密集",
+                "reason": "画面融合自然，台词接地气",
+            }
+        ]
+        system, user = logic.build_chat_notice_prompt(
+            "你是温柔又爱吐槽的朋友。", items, shared_via_dm=True, dm_count=2
+        )
+        self.assertIn("你是温柔又爱吐槽的朋友。", system)
+        self.assertIn("禁止附带任何网址/链接", system)
+        self.assertIn("不要照抄视频完整原标题", system)
+        self.assertIn("本次已在 B 站私信分享数量：2 条", user)
+        self.assertIn("画面融合自然", user)
+
+        cleaned = logic.clean_chat_notice(
+            "<think>先想想</think>\n“刚在B站私信转了俩视频，沈腾演斯内普那个笑死我了！ https://www.bilibili.com/video/BV1UnSxztE3B (BV1UnSxztE3B)”"
+        )
+        self.assertIn("沈腾演斯内普", cleaned)
+        self.assertNotIn("https://", cleaned)
+        self.assertNotIn("BV1UnSxztE3B", cleaned)
+        self.assertNotIn("先想想", cleaned)
+
+        fb = logic.fallback_chat_notice(items, shared_via_dm=True, dm_count=2)
+        self.assertIn("2 个", fb)
+        self.assertNotIn("http", fb)
+        self.assertNotIn("BV", fb)
+
+    def test_sent_context_includes_details_and_push_text(self):
+        entries = [
+            {
+                "date": "2026-12-26",
+                "time": "12-26 13:52",
+                "kind": "dm",
+                "count": 1,
+                "items": [
+                    {
+                        "bvid": "BV1UnSxztE3B",
+                        "title": "沈腾·斯内普与魁地奇比赛",
+                        "up": "岩罗Crv",
+                        "url": "https://www.bilibili.com/video/BV1UnSxztE3B",
+                        "one_liner": "沈腾版斯内普乱入魁地奇",
+                        "reason": "画面融合自然，笑点密集",
+                    }
+                ],
+            },
+            {
+                "date": "2026-12-26",
+                "time": "12-26 13:52",
+                "kind": "push",
+                "style": "persona",
+                "count": 1,
+                "text": "刚在B站给你丢了个沈腾演斯内普的二创，笑死我了，空了记得看！",
+                "items": [
+                    {
+                        "bvid": "BV1UnSxztE3B",
+                        "title": "沈腾·斯内普与魁地奇比赛",
+                        "up": "岩罗Crv",
+                        "url": "https://www.bilibili.com/video/BV1UnSxztE3B",
+                        "one_liner": "沈腾版斯内普乱入魁地奇",
+                        "reason": "画面融合自然，笑点密集",
+                    }
+                ],
+            },
+        ]
+        ctx = logic.build_sent_context(entries, today="2026-12-26")
+        self.assertIn("你当时在聊天里说", ctx)
+        self.assertIn("沈腾演斯内普的二创", ctx)
+        self.assertIn("最近分享视频的内容看点", ctx)
+        self.assertIn("岩罗Crv", ctx)
+        self.assertIn("画面融合自然", ctx)
+        # 同一 BV 在详情区只展开一次
+        self.assertEqual(ctx.count("· 《沈腾·斯内普与魁地奇比赛》"), 1)
+
+        hist = logic.render_sent_history(entries)
+        self.assertIn("当时发送文案", hist)
+        self.assertIn("沈腾版斯内普乱入魁地奇", hist)
+
+    def test_extract_video_detail_and_up_followers(self):
+        base = {"bvid": "BV1FANS00001", "title": "旧标题", "url": "https://www.bilibili.com/video/BV1FANS00001"}
+        raw_detail = {
+            "View": {
+                "aid": 123,
+                "cid": 456,
+                "title": "新标题",
+                "pic": "https://i0.hdslb.com/a.jpg",
+                "owner": {"name": "大UP", "mid": 999},
+                "desc": "简介",
+                "duration": 180,
+                "pubdate": 1790000000,
+                "stat": {"view": 50000},
+            },
+            "Card": {"follower": 320000, "card": {"fans": 320000}},
+        }
+        detail = logic.extract_video_detail(base, raw_detail)
+        self.assertEqual(detail["up"], "大UP")
+        self.assertEqual(detail["up_followers"], 320000)
+        self.assertTrue(logic.meets_up_followers(detail, 250000))
+        self.assertFalse(logic.meets_up_followers(detail, 500000))
+        self.assertTrue(logic.meets_up_followers({"bvid": "BV1"}, 250000))  # 未取到粉丝数时不误杀
+
+        # 平铺 get_info 格式也兼容
+        flat = logic.extract_video_detail(base, raw_detail["View"])
+        self.assertEqual(flat["aid"], 123)
+        self.assertNotIn("up_followers", flat)
+
+        # prompt 展示粉丝数与营销号标尺
+        system, user = logic.build_judge_prompt(detail, "字幕", [])
+        self.assertIn("营销号", system)
+        self.assertIn("粉丝 32.0万", user)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,9 +9,9 @@ AstrBot 插件：按关键词搜 B 站近几天的视频，**逐条读字幕原�
 - ✅ 二维码登录（`login_v2` / passport 直连），凭据只存在 AstrBot 数据目录的 `plugin_data/astrbot_plugin_bili_scroll/bili_credential.json`
 - ✅ 关键词搜索 + 最近 `days` 天过滤 + 判重（`seen.md`）
 - ✅ 读**字幕原文**（不是摘要）再让宿主 LLM 判断；没字幕的跳过并在报告里写明跳过了几条
-- ✅ 日报写到 `out/<日期>.md`，归档到 `digest/<月份>.md`，主动推送到最近一次 `/bili_scroll` 的会话
-- ✅ 可选把日报发到 B 站私信（`dm_mode` = off/only/both；默认 off；`dm_share_mode=single` 时逐条分享每条视频，优先尝试原生分享卡片，B 站 web 接口不支持时自动发自然文字 + 链接；注意 B 站禁止自投，`dm_uid` 需是另一个账号）
-- ✅ **记得自己发过什么**：日报/私信/评论都记进 `sent.jsonl`，在**主人登记的私聊会话**里注入对话上下文，bot 能回答「你给我发过什么」（陌生会话、群聊不注入）；也可 `/bili_sent` 或让 bot 调 `bili_sent_history` 工具查
+- ✅ 日报归档与聊天分享解耦：完整 Markdown 仍写入 `out/<日期>.md`（并归档到 `digest/<月份>.md`），聊天推送默认采用**当前会话人设简短提醒**（`chat_push_style=persona`），不贴链接、不抄完整标题、不刷屏；也支持切回 `markdown` 发送完整日报
+- ✅ 可选把挑中的视频发到 B 站私信（`dm_mode` = off/only/both；默认 off；`dm_share_mode=single` 时按质量排序逐条分享，优先尝试原生分享卡片，B 站 web 接口不支持时自动发自然文字 + 链接；注意 B 站禁止自投，`dm_uid` 需是另一个账号）
+- ✅ **真正记得自己发过什么**：分享记录写入 `sent.jsonl`（含视频 UP、一句话看点、推荐理由摘要、质量分以及 bot 在聊天里发过的原话），在**主人登记的私聊会话**里注入对话上下文，bot 聊起刚发的视频能自然接话（陌生会话、群聊不注入）；也可 `/bili_sent` 或让 bot 调 `bili_sent_history` 工具查
 - ✅ 可选：发一条公开评论 @ 你（默认关、所有入口共用限量与安全闸门），发完复核「回执成功 ≠ 公开可见」
 - ✅ 可选（默认关）**会话沉寂时自己刷视频分享**：主人安静超过 `proactive_idle_minutes` 后，像自己刷首页一样看几条推荐（推荐流+关键词混合），挑中后按 `proactive_delivery` 走公开评论或 B站私信；有每日次数、最短间隔、安静时段三重限制
 - ❌ 不点赞 / 不投币 / 不收藏 / 不关注 / 不发动态；B 站私信默认关闭（`dm_mode=off`），公开评论也默认关闭（`auto_comment=false`）
@@ -59,7 +59,11 @@ https://github.com/SIiOC/astrbot-plugin-bili-scroll
 
 **推荐组合（通知优先）**：单纯想收到提醒时，优先用默认聊天日报，或配置 B 站私信并选择 `dm_share_mode=digest` 汇总发送；公开评论是可选能力，默认关闭，开启前请先确认 `auto_comment=true`、`mention_name` 和各配额。需要评论 @ 时再按下面说明小量开启。
 
-- **push_qq**：默认 true。关掉后不再向 QQ/聊天主动推送日报与错误提示（只写日志）。
+- **push_qq**：默认 true。关掉后不再向 QQ/聊天主动推送消息与错误提示（只写日志）。
+- **chat_push_style**（默认 `persona`）：
+  - `persona`：读取当前会话人设，只围绕本轮刚发出去的（按质量排前的 1–3 条）生成一条简短口语化的主动消息，像真人刚在 B 站转完视频切回 QQ 随口提一句；提示词与正则双重过滤，**绝不附带链接、完整长标题、BV 号或 Markdown 统计**；自动轮次没挑中/没发出时静默不打扰；完整 Markdown 仍静默保存于 `out/<日期>.md` 供 WebUI 随时查看。可选 `chat_notice_hint` 追加口吻要求。
+  - `markdown`：把完整 Markdown 日报切段直接推送到聊天（旧行为）。
+- **proactive_notify_chat**（默认 false）：平时主动刷（`proactive_share=true`）发完 B 站私信后，是否也在聊天里用人设顺口发一句简短提醒。
 - **auto_comment / mention_name**：公开评论的**总开关**，普通/主动/强制/测试入口共用；`mention_name` 留空也不发。用登录的 B 站账号评论 `@你主号昵称 一句话`。新号可能有等级/风控限制，建议先手动试一条。
 - **评论安全红线**：每条候选评论先过本地硬过滤（链接、额外 @、注入残留、攻击/拉踩、数字或联系方式格式等可识别的个人信息，以及 `comment_blocklist` 命中）；`comment_guard_review`（默认开启）再让模型复核真实姓名、个人信息、安全与质量，启用时复核不通过就跳过该正文。人设评论调用失败或返回空内容时会尝试使用判断结果中的一句话，但备选文案仍需通过本地过滤、启用的复核及后续字数/套话/重复、质量与配额检查，不会绕过闸门硬发。主人可在 `comment_blocklist` 填自己的真实姓名、学校/单位、城市等禁词。
 
@@ -79,7 +83,7 @@ https://github.com/SIiOC/astrbot-plugin-bili-scroll
 - **dm_mode**（可选，默认 off）：`off`/`only`/`both` 发 B 站私信。⚠️ **B 站不允许给自己发私信**（`21026`）：登录账号是发送方，`dm_uid` 必须是**另一个账号**的 UID。小号 → 主号私信可用，适合不需要公开评论的普通通知。
 - **dm_share_mode**（默认 `single`）：`single`=每条视频尝试发一条 B 站原生分享卡片；**web 私信接口实测只接受 1/2/5**，卡片会被 `-400` 拒绝，此时自动发自然口吻文字 + BV 链接（不会再用固定模板）；`digest`=所有视频汇总成一条（旧行为）。默认每轮最多 3 条、每天最多 10 条、间隔 5 秒。
 - 逐条分享会跳过当天已发过的 BV；发送失败不重试，避免重复私信；B 站私信有频率/内容限制，建议保持默认的保守配额。
-- 每轮日报/私信/评论都会追加到 `sent.jsonl`；`on_llm_request` 钩子把最近 `sent_context_days` 天的记录注入系统提示，所以**在主人登记的私聊会话**里问「今天给我发了什么」bot 能直接答。注入与 `bili_sent_history` 工具都只对该私聊会话生效，其它会话/陌生人/群聊问不出发送记录。
+- 每轮推送/私信/评论都会追加到 `sent.jsonl`（保存每个视频的 `up`、`one_liner`、`reason`、`quality` 以及 bot 在聊天里发过的原话 `text`）；`on_llm_request` 钩子把最近 `sent_context_days` 天的发送记录、原话与去重后的视频看点注入对话上下文（最多约 1800 字），所以**在主人登记的私聊会话**里聊起刚发的视频，bot 能自然对上话。注入与 `bili_sent_history` 工具都只对该私聊会话生效，其它会话/陌生人/群聊问不出发送记录。
 - 更早的记录：`/bili_sent`，或 bot 自己调用 `bili_sent_history` 工具。
 - 私信上限 `dm_text_limit=500`（B 站超长会报 21007，超了会先丢理由再截断）。
 
@@ -122,22 +126,24 @@ mix_popular_pct: 10     # 约 10% 候选来自热门榜
 
 页面「快捷设置」的关键词编辑器支持增删行、逐项改百分比；来源占比区有三个输入框和比例条。
 
-## 判断权重与用户喜好
+## 判断权重、质量硬底线与用户喜好
 
-最终是否挑中不再只看模型一句“值不值得”，而是加权：
+最终是否挑中同时看「加权综合分」和「内容质量硬底线」：
 
 ```
 最终分 = 用户偏好分 × preference_weight + 模型质量分 × (100 - preference_weight)
-入选条件：最终分 >= pick_threshold
+入选条件：模型质量分 >= min_quality  且  最终分 >= pick_threshold
 ```
 
 - 用户偏好分：关键词搜索命中 **100**，首页推荐 **60**，热门榜 **50**
-- 模型质量分：判断模型给出的 0–100，按视频本身的质量/观赏性打分，与关键词无关
-- 默认 `preference_weight: 70`、`pick_threshold: 65`
+- 模型质量分：判断模型给出的 0–100，按视频本身的质量/观赏性打分（舞蹈/cos/颜值/游戏按完成度与观赏性正常打高分；糊画质录屏/标题党/搬运拼凑/纯引流打 45 分以下）
+- 默认 `preference_weight: 70`、`pick_threshold: 65`、`min_quality: 55`、`min_play: 1000`、`min_up_followers: 0`
+- 支持通过 `min_up_followers` 限定 UP 主最低粉丝量（基于详情接口单次返回，零额外请求），不达标在读字幕/抽帧/调模型之前直接跳过并记重，省 token 也挡掉批量起号营销号
+- 挑中后会按 `(quality, score)` 降序排序，确保 B 站私信与聊天分享优先推荐本轮质量最高的视频
 
-效果：你设置的关键词命中后，只要模型质量不低于约 17 分就会入选；推荐流/热门要质量更高才能进。换句话说，**你的喜好权重大于模型判断**，模型只负责过滤明显低质内容。想更听模型就把 `preference_weight` 调低，想完全按关键词就调到 100。
+效果：关键词搜索先用 `min_play` 过滤掉几十/几百播放的直播录屏和引流号，再用 `min_up_followers` 筛掉粉丝量未达门槛的小号，最后由 `min_quality` 拦下低分水视频与营销号（即使命中关键词也不会硬抬入选）。如果同时开启了首页推荐/热门来源，建议把 `preference_weight` 调到 `25–45`，让高质量推荐流与热门视频也能顺利过线。
 
-页面快捷设置里可直接改「用户喜好权重」和「入选分数线」。
+页面快捷设置里可直接改「用户喜好权重」「入选分数线」「内容质量硬底线」「最低播放量」「UP最低粉丝量」。
 
 ## 无字幕视频
 
@@ -228,6 +234,7 @@ AstrBot WebUI →「插件 WebUI」→「刷会儿B站」（插件详情页里�
 | `peak_valley` | false | 只在 12:00–14:00 / 18:00–09:00 谷时窗跑 |
 | `proactive_share` | false | 会话沉寂时自己刷视频分享 |
 | `proactive_delivery` | "comment" | comment=公开评论 / dm=只发 B站私信 / both=两者都试；dm 不要求 auto_comment |
+| `proactive_notify_chat` | false | 主动私信分享后是否也在聊天用人设顺口提一句（无链接、无完整标题） |
 | `proactive_idle_minutes` | 30 | 主人会话安静多少分钟后才刷（5–1440） |
 | `proactive_max_per_day` | 2 | 每天最多主动分享几次（0–10；0 = 不限，不建议） |
 | `proactive_min_gap_minutes` | 120 | 两次主动分享最短间隔（0–1440；按时段叠加随机抖动，空刷也会休整） |
@@ -241,6 +248,9 @@ AstrBot WebUI →「插件 WebUI」→「刷会儿B站」（插件详情页里�
 | `mix_popular_pct` | 0 | 候选里热门榜占比（0–100） |
 | `preference_weight` | 70 | 用户偏好权重（0–100）；最终分 = 偏好×权重 + 模型质量×(100-权重) |
 | `pick_threshold` | 65 | 入选分数线（0–100） |
+| `min_quality` | 55 | 内容质量硬底线（0–100，0 = 关闭）；低于该分哪怕命中关键词也不入选，过滤水视频 |
+| `min_play` | 1000 | 关键词搜索最低播放量（0 = 不限），前置过滤低播放录屏与引流号 |
+| `min_up_followers` | 0 | UP 主最低粉丝量（0 = 不限）；在读字幕/抽帧/调模型前直接拦截，零额外请求 |
 | `no_subtitle_policy` | skip | 无字幕视频策略：skip / summary / comments / vision |
 | `vision_provider_id` | "" | 抽帧用的多模态模型 ID；留空自动找支持图片的模型 |
 | `vision_max_frames` | 5 | 一次抽帧张数（2–8） |
@@ -253,9 +263,11 @@ AstrBot WebUI →「插件 WebUI」→「刷会儿B站」（插件详情页里�
 | `judge_timeout` | 90 | 单条判断超时（秒） |
 | `read_comments` | true | 判断时参考评论区（每条多一次请求） |
 | `min_subtitle_chars` | 30 | 字幕少于该字数按「无语音」跳过 |
-| `report_level` | full | full / thin / none |
-| `push_qq` | true | 是否向聊天主动推送日报与错误提示 |
-| `push_chunk_size` | 1500 | 长日报分段长度 |
+| `report_level` | full | 本地归档日报详细程度：full / thin / none |
+| `push_qq` | true | 是否向聊天主动推送分享提醒与错误提示 |
+| `chat_push_style` | "persona" | `persona`=人设口吻简短主动消息（无链接/无完整标题）；`markdown`=旧版完整 Markdown 日报 |
+| `chat_notice_hint` | "" | `chat_push_style=persona` 时的附加口吻要求，可留空 |
+| `push_chunk_size` | 1500 | 长日报分段长度（`markdown` 风格时生效） |
 | `auto_comment` | false | ⚠️ 用登录的 B 站账号在别人视频下发公开评论 |
 | `mention_name` | "" | 要 @ 的 B 站昵称；留空不发评论 |
 | `comment_per_round` | 1 | 每轮最多几条评论（1–3，且受每日/同 UP/间隔限制） |
@@ -339,7 +351,7 @@ B 站风控。插件会自动退避并熔断冷却（页面显示剩余分钟）
 ## 开发 / 测试
 
 ```powershell
-# 单测（114 个；纯逻辑/存储层不需要 AstrBot，编排层测试需要 AstrBot 源码）
+# 单测（226+ 个；纯逻辑/存储层不需要 AstrBot，编排层测试需要 AstrBot 源码）
 $env:ASTRBOT_SRC = '<AstrBot 源码根目录>'
 & '<AstrBot venv python>' -m unittest discover -s tests -v
 
@@ -360,9 +372,9 @@ main.py          Star 插件：命令、自动循环、LLM 判断、报告、推
 bili_client.py   B 站适配层：登录/搜索/详情/字幕/评论/复核（唯一依赖 bilibili_api 的文件；风控退避）
 logic.py         纯函数：解析、字幕、JSON 提取、报告渲染、分段、注入过滤
 store.py         数据层：凭证、判重、日报、归档、状态、判断缓存（纯标准库）
-web_api.py       WebUI 插件页面后端：11 个端点（状态/扫码/轮询/跑一轮/预览/配置/日报/历史）
+web_api.py       WebUI 插件页面后端：12 个端点（状态/扫码/轮询/跑一轮/主动刷/预览/配置/日报/历史）
 pages/bili-panel/ WebUI 控制台页面（扫码、状态、跑一轮、预览评论、日报与历史）
-tests/           190+ 个单测（离线，不需要联网/不需要 B 站账号）
+tests/           226+ 个单测（离线，不需要联网/不需要 B 站账号）
 ```
 
 说明：

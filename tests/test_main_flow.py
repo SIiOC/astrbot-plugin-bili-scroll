@@ -99,9 +99,13 @@ class FakeClient:
     def has_credential(self):
         return True
 
-    async def search_keywords(self, keywords, days=7, limit=24, weights=None):
+    async def search_keywords(
+        self, keywords, days=7, limit=24, weights=None, min_play=0
+    ):
         self.search_limits.append(limit)
+        self.last_search_keywords = list(keywords)
         self.last_search_weights = weights
+        self.last_min_play = min_play
         return self.items
 
     async def homepage_feed(self, limit=20):
@@ -168,6 +172,8 @@ class FakeContext:
         self.persona_manager = FakePersonaManager()
         self.comment_calls = []
         self.comment_reply = None
+        self.notice_calls = []
+        self.notice_reply = None
         self.judge_reply = None
         self.judge_calls = 0
         self.guard_calls = 0
@@ -190,6 +196,10 @@ class FakeContext:
         if system_prompt and "评论区" in system_prompt:
             self.comment_calls.append(system_prompt)
             text = self.comment_reply or '"这个人设写出来的评论，有点东西。"'
+            return SimpleNamespace(completion_text=text)
+        if system_prompt and "禁止附带任何网址/链接" in system_prompt:
+            self.notice_calls.append((system_prompt, prompt))
+            text = self.notice_reply or "刚刷B站顺手给你私信转了个超有意思的视频，空了记得去看呀～"
             return SimpleNamespace(completion_text=text)
         self.judge_calls += 1
         if self.judge_reply:
@@ -323,14 +333,32 @@ class TestRoundFlow(unittest.TestCase):
         plugin, _client = self._plugin(
             [item], {item["bvid"]: "字幕" * 20}, {"旧闻": False}
         )
-        # 关键词来源偏好 100，模型说 worth=false 但 quality 兜底 30：
-        # 100*0.7 + 30*0.3 = 79 >= 65，仍应入选
+        # 质量 60 过硬底线（55），即使模型说 worth=false，关键词偏好加权后仍可入选
+        plugin.context.judge_reply = (
+            '{"quality": 60, "worth": false, "reason": "有点意思", "one_liner": "可以看看"}'
+        )
         result = asyncio.run(plugin._run_round("test:FriendMessage:1"))
         self.assertEqual(result, "ok")
         report = plugin.store.read_report(
             __import__("datetime").datetime.now().strftime("%Y-%m-%d")
         )
         self.assertIn("### BV1DANCE0001", report)
+
+    def test_min_quality_blocks_low_quality_keyword_video(self):
+        item = make_item("BV1WATER0001", "标题党水视频")
+        plugin, _client = self._plugin(
+            [item], {item["bvid"]: "字幕" * 20}, {"标题党水视频": False}
+        )
+        # 关键词来源偏好 100，但模型给 quality=30 < min_quality(55)，必须被硬底线拦截
+        plugin.context.judge_reply = (
+            '{"quality": 30, "worth": false, "reason": "画质模糊的搬运录屏", "one_liner": "不推荐"}'
+        )
+        result = asyncio.run(plugin._run_round("test:FriendMessage:1"))
+        self.assertEqual(result, "ok")
+        report = plugin.store.read_report(
+            __import__("datetime").datetime.now().strftime("%Y-%m-%d")
+        )
+        self.assertNotIn("### BV1WATER0001", report)
 
     def test_round_skips_no_subtitle(self):
         item = make_item("BV1phJi64EgR", "无字幕")
@@ -807,7 +835,7 @@ class TestRoundFlow(unittest.TestCase):
         plugin.cfg["keywords"] = [f"kw{i}" for i in range(30)]
         seen = {}
 
-        async def capture(keywords, days=7, limit=24, weights=None):
+        async def capture(keywords, days=7, limit=24, weights=None, min_play=0):
             seen["keywords"] = list(keywords)
             seen["weights"] = weights
             return client.items
@@ -1406,6 +1434,145 @@ class TestPushAndJudgeDiagnostics(unittest.TestCase):
         self.assertEqual(slot, "21:30")
         self.assertEqual(done, ["12:30", "18:30", "21:30"])
         self.assertTrue(all_done)
+
+    def test_persona_chat_notice_no_links_ranked_and_recorded(self):
+        low = make_item("BV1LOW000001", "一般视频完整长标题")
+        high = make_item("BV1HIGH00001", "超级好看的舞蹈完整长标题")
+        client = FakeClient(
+            [low, high],
+            {low["bvid"]: "字幕内容" * 10, high["bvid"]: "字幕内容" * 10},
+            {},
+        )
+        plugin = make_plugin(
+            self._tmp.name,
+            {
+                **self.cfg,
+                "dm_mode": "both",
+                "dm_uid": 186630420,
+                "dm_share_mode": "single",
+                "dm_share_limit": 1,
+                "chat_push_style": "persona",
+            },
+            client,
+            {},
+        )
+        replies = iter(
+            [
+                '{"quality": 65, "worth": true, "reason": "中规中矩", "one_liner": "凑合能看"}',
+                '{"quality": 92, "worth": true, "reason": "编舞干净镜头很稳", "one_liner": "高完成度宅舞翻跳"}',
+            ]
+        )
+
+        orig_llm = plugin.context.llm_generate
+
+        async def sequenced_llm(chat_provider_id, prompt, system_prompt=None, image_urls=None):
+            if system_prompt and "禁止附带任何网址/链接" in system_prompt:
+                plugin.context.notice_calls.append((system_prompt, prompt))
+                return SimpleNamespace(
+                    completion_text=(
+                        "刚在B站给你丢了个跳得超齐的宅舞，空了记得看！ "
+                        "https://www.bilibili.com/video/BV1HIGH00001"
+                    )
+                )
+            return SimpleNamespace(completion_text=next(replies))
+
+        plugin.context.llm_generate = sequenced_llm
+        result = asyncio.run(plugin._run_round("test:FriendMessage:1", source="auto"))
+        self.assertEqual(result, "ok")
+        # 质量高的 BV1HIGH00001 必须排第一并优先走私信分享
+        self.assertEqual(len(client.share_dms), 1)
+        self.assertEqual(client.share_dms[0][1]["bvid"], "BV1HIGH00001")
+        # QQ 收到的是人设通知，硬清洗掉了链接与 BV 号，也不含 Markdown 日报头
+        self.assertEqual(len(plugin.context.sent), 1)
+        chat_text = plugin.context.sent[0][1]
+        self.assertIn("跳得超齐的宅舞", chat_text)
+        self.assertNotIn("https://", chat_text)
+        self.assertNotIn("BV1HIGH00001", chat_text)
+        self.assertNotIn("# 刷B站日报", chat_text)
+        # 通知提示词里注入了当前会话人设
+        self.assertEqual(len(plugin.context.notice_calls), 1)
+        self.assertIn("你是测试人设", plugin.context.notice_calls[0][0])
+        # sent.jsonl 记住了视频看点与聊天原话，供后续对话注入
+        sent = plugin.store.recent_sent(days=1, limit=10)
+        push_entry = [e for e in sent if e.get("kind") == "push"][-1]
+        self.assertEqual(push_entry["style"], "persona")
+        self.assertEqual(push_entry["text"], chat_text)
+        self.assertEqual(push_entry["items"][0]["one_liner"], "高完成度宅舞翻跳")
+        self.assertEqual(push_entry["items"][0]["reason"], "编舞干净镜头很稳")
+
+    def test_persona_auto_empty_is_silent(self):
+        plugin = make_plugin(
+            self._tmp.name,
+            {**self.cfg, "chat_push_style": "persona"},
+            FakeClient([], {}, {}),
+            {},
+        )
+        result = asyncio.run(plugin._run_round("test:FriendMessage:1", source="auto"))
+        self.assertEqual(result, "empty")
+        self.assertEqual(plugin.context.sent, [])
+
+    def test_proactive_notify_chat_and_all_keywords(self):
+        item = make_item("BV1ProNotice1", "超好看的美食探店")
+        client = FakeClient([item], {item["bvid"]: "字幕内容" * 10}, {})
+        plugin = make_plugin(
+            self._tmp.name,
+            {
+                **self.cfg,
+                "keywords": ["k1:20", "k2:20", "k3:20", "k4:20", "k5:20"],
+                "proactive_share": True,
+                "proactive_delivery": "dm",
+                "proactive_notify_chat": True,
+                "proactive_source": "keywords",
+                "proactive_quiet_start": "00:00",
+                "proactive_quiet_end": "00:00",
+                "proactive_idle_minutes": 30,
+                "dm_uid": 186630420,
+                "min_play": 2000,
+            },
+            client,
+            {},
+        )
+        plugin.store.update_state(lambda s: s.update({"last_user_active_ts": time.time() - 3600}))
+        result = asyncio.run(plugin._run_proactive())
+        self.assertEqual(result, "shared")
+        self.assertEqual(client.last_search_keywords, ["k1", "k2", "k3", "k4", "k5"])
+        self.assertEqual(client.last_min_play, 2000)
+        self.assertEqual(len(plugin.context.sent), 1)
+        self.assertNotIn("http", plugin.context.sent[0][1])
+
+    def test_min_up_followers_blocks_before_subtitle_and_llm(self):
+        small_up = {**make_item("BV1SMALLUP01", "小号视频"), "up_followers": 50000}
+        big_up = {**make_item("BV1BIGUP0001", "大UP精品"), "up_followers": 320000}
+        client = FakeClient(
+            [small_up, big_up],
+            {small_up["bvid"]: "字幕" * 20, big_up["bvid"]: "字幕" * 20},
+            {},
+        )
+        subtitle_called = []
+        orig_sub = client.subtitle_text
+
+        async def track_sub(item):
+            subtitle_called.append(item["bvid"])
+            return await orig_sub(item)
+
+        client.subtitle_text = track_sub
+        plugin = make_plugin(
+            self._tmp.name,
+            {**self.cfg, "min_up_followers": 250000},
+            client,
+            {},
+        )
+        result = asyncio.run(plugin._run_round("test:FriendMessage:1", source="auto"))
+        self.assertEqual(result, "ok")
+        # 小号在读字幕之前就被拦截，不调 subtitle_text 也不调 LLM，且记入 seen
+        self.assertEqual(subtitle_called, ["BV1BIGUP0001"])
+        self.assertEqual(plugin.context.judge_calls, 1)
+        seen_text = plugin.store.seen_text()
+        self.assertIn("BV1SMALLUP01", seen_text)
+        self.assertIn("UP粉丝不足", seen_text)
+        report = plugin.store.read_report(datetime.now().strftime("%Y-%m-%d"))
+        self.assertIn("### BV1BIGUP0001", report)
+        self.assertNotIn("### BV1SMALLUP01", report)
 
 
 if __name__ == "__main__":

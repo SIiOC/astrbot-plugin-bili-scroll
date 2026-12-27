@@ -49,10 +49,13 @@ _BOOL_KEYS = {
     "inject_sent_context",
     "nl_trigger",
     "proactive_share",
+    "proactive_notify_chat",
 }
 _INT_KEYS: dict[str, tuple[int, int]] = {
     "per_day": (0, 999),
     "days": (1, 30),
+    "min_play": (0, 10000000),
+    "min_up_followers": (0, 100000000),
     "max_candidates": (1, 100),
     "comment_per_round": (1, 3),
     "comment_text_limit": (20, 150),
@@ -85,12 +88,15 @@ _INT_KEYS: dict[str, tuple[int, int]] = {
     "vision_timeout": (30, 300),
     "preference_weight": (0, 100),
     "pick_threshold": (0, 100),
+    "min_quality": (0, 100),
 }
 _STR_KEYS = {
     "run_at",
     "mention_name",
     "comment_persona_hint",
     "comment_blocklist",
+    "chat_push_style",
+    "chat_notice_hint",
     "dm_mode",
     "dm_share_mode",
     "proactive_quiet_start",
@@ -101,6 +107,7 @@ _STR_KEYS = {
     "vision_provider_id",
     "ffmpeg_path",
 }
+_CHAT_PUSH_STYLES = {"persona", "markdown"}
 _DM_MODES = {"off", "only", "both"}
 _DM_SHARE_MODES = {"single", "digest"}
 _PROACTIVE_DELIVERIES = {"comment", "dm", "both"}
@@ -170,6 +177,9 @@ def apply_config_updates(plugin, payload: dict) -> dict:
             continue
         if key in _STR_KEYS:
             text = str(value or "").strip()
+            if key == "chat_push_style" and text not in _CHAT_PUSH_STYLES:
+                issues.append("chat_push_style: 只能是 persona / markdown")
+                continue
             if key == "dm_mode" and text not in _DM_MODES:
                 issues.append("dm_mode: 只能是 off / only / both")
                 continue
@@ -488,6 +498,10 @@ class BiliScrollWebAPI:
                     "comment_dedupe_pct", 85, minimum=0
                 ),
                 "push_qq": bool(plugin._cfg("push_qq", True)),
+                "chat_push_style": str(
+                    plugin._cfg("chat_push_style", "persona") or "persona"
+                ),
+                "chat_notice_hint": str(plugin._cfg("chat_notice_hint", "") or ""),
                 "dm_mode": str(plugin._cfg("dm_mode", "off") or "off"),
                 "dm_share_mode": str(plugin._cfg("dm_share_mode", "single") or "single"),
                 "dm_share_limit": plugin._cfg_int("dm_share_limit", 3, minimum=1),
@@ -526,8 +540,14 @@ class BiliScrollWebAPI:
                     "preference_weight", 70, minimum=0
                 ),
                 "pick_threshold": plugin._cfg_int("pick_threshold", 65, minimum=0),
+                "min_quality": plugin._cfg_int("min_quality", 55, minimum=0),
+                "min_play": plugin._cfg_int("min_play", 1000, minimum=0),
+                "min_up_followers": plugin._cfg_int("min_up_followers", 0, minimum=0),
                 "inject_sent_context": bool(plugin._cfg("inject_sent_context", True)),
                 "proactive_share": bool(plugin._cfg("proactive_share", False)),
+                "proactive_notify_chat": bool(
+                    plugin._cfg("proactive_notify_chat", False)
+                ),
                 "proactive_delivery": str(
                     plugin._cfg("proactive_delivery", "comment") or "comment"
                 ),

@@ -382,10 +382,11 @@ class BiliScrollPlugin(Star):
         seen_entries: list[tuple[str, str, str]] = []
         try:
             source = str(self._cfg("proactive_source", "mixed") or "mixed").strip().lower()
-            entries = logic.effective_keyword_entries(self._cfg("keywords", []))[:3]
+            entries = logic.effective_keyword_entries(self._cfg("keywords", []))[:10]
             keywords = [name for name, _weight in entries]
             keyword_weights = [weight for _name, weight in entries]
             days = max(1, self._cfg_int("days", 7, minimum=1))
+            min_play = self._cfg_int("min_play", 1000, minimum=0)
             candidates: list[dict] = []
             if source == "mixed":
                 mix_keywords = self._cfg_int("mix_keywords_pct", 100)
@@ -413,6 +414,7 @@ class BiliScrollPlugin(Star):
                             days=days,
                             limit=budgets["keywords"],
                             weights=keyword_weights,
+                            min_play=min_play,
                         )
                         for keyword_item in pools["keywords"]:
                             keyword_item.setdefault("source", "keyword")
@@ -436,7 +438,11 @@ class BiliScrollPlugin(Star):
             else:
                 try:
                     candidates = await self.client.search_keywords(
-                        keywords, days=days, limit=6, weights=keyword_weights
+                        keywords,
+                        days=days,
+                        limit=6,
+                        weights=keyword_weights,
+                        min_play=min_play,
                     )
                 except Exception as exc:  # noqa: BLE001
                     self.logger.warning("[bili-scroll] 主动刷关键词搜索失败：%s", exc)
@@ -453,6 +459,7 @@ class BiliScrollPlugin(Star):
                 return "empty"
 
             min_chars = self._cfg_int("min_subtitle_chars", 30)
+            min_up_followers = self._cfg_int("min_up_followers", 0, minimum=0)
             risk_threshold = max(1, self._cfg_int("risk_abort_threshold", 3, minimum=1))
             picked: list[dict] = []
             for item in unseen:
@@ -463,6 +470,25 @@ class BiliScrollPlugin(Star):
                     break
                 try:
                     detail = await self.client.video_detail(item)
+                except Exception as exc:  # noqa: BLE001
+                    self.logger.warning("[bili-scroll] 主动刷跳过 %s：%s", item.get("bvid"), exc)
+                    continue
+                if not logic.meets_up_followers(detail, min_up_followers):
+                    fans_text = logic.format_count_cn(detail.get("up_followers"))
+                    floor_text = logic.format_count_cn(min_up_followers)
+                    seen_entries.append(
+                        (detail["bvid"], today, f"跳过（UP粉丝不足：{fans_text}<{floor_text}）")
+                    )
+                    self.logger.debug(
+                        "[bili-scroll] 主动刷跳过 %s（UP %s 粉丝 %s < %s）",
+                        detail["bvid"],
+                        detail.get("up", ""),
+                        fans_text,
+                        floor_text,
+                    )
+                    await asyncio.sleep(CANDIDATE_INTERVAL)
+                    continue
+                try:
                     subtitle = await self.client.subtitle_text(detail)
                 except Exception as exc:  # noqa: BLE001
                     self.logger.warning("[bili-scroll] 主动刷跳过 %s：%s", item.get("bvid"), exc)
@@ -528,6 +554,22 @@ class BiliScrollPlugin(Star):
                     continue
                 picked.append(candidate)
                 seen_entries.append((detail["bvid"], today, "主动分享"))
+                if dm_sent and bool(self._cfg("proactive_notify_chat", False)) and self._umo:
+                    notice = await self._compose_chat_notice(
+                        self._umo, [candidate], shared_via_dm=True, dm_count=1
+                    )
+                    if notice and await self._push(self._umo, notice):
+                        self._record_sent(
+                            "push",
+                            self._umo,
+                            [candidate],
+                            extra={
+                                "style": "persona",
+                                "text": notice,
+                                "via_dm": True,
+                                "source": "proactive",
+                            },
+                        )
                 self.logger.info(
                     "[bili-scroll] 主动分享：%s《%s》通道=%s",
                     detail["bvid"],
@@ -970,6 +1012,7 @@ class BiliScrollPlugin(Star):
             f"{name} {percent}%" for name, percent in entries
         ]
         days = max(1, min(30, self._cfg_int("days", 7, minimum=1)))
+        min_play = self._cfg_int("min_play", 1000, minimum=0)
         limit = max(1, min(100, self._cfg_int("max_candidates", 30, minimum=1)))  # 硬上限 100 条候选
         min_chars = self._cfg_int("min_subtitle_chars", 30)
         judge_timeout = float(self._cfg("judge_timeout", 90) or 90)
@@ -985,7 +1028,11 @@ class BiliScrollPlugin(Star):
         pools: dict[str, list[dict]] = {}
         if budgets.get("keywords"):
             pools["keywords"] = await self.client.search_keywords(
-                keywords, days=days, limit=budgets["keywords"], weights=keyword_weights
+                keywords,
+                days=days,
+                limit=budgets["keywords"],
+                weights=keyword_weights,
+                min_play=min_play,
             )
             for keyword_item in pools["keywords"]:
                 keyword_item.setdefault("source", "keyword")
@@ -1016,7 +1063,8 @@ class BiliScrollPlugin(Star):
             budgets.get("popular", 0),
         )
         if not unseen:
-            await self._push(umo, f"这一轮没有新视频（候选 {len(candidates)} 条都看过了）。")
+            if source != "auto":
+                await self._push(umo, f"这一轮没有新视频（候选 {len(candidates)} 条都看过了）。")
             self._touch_run(now)
             return "empty"
 
@@ -1031,6 +1079,7 @@ class BiliScrollPlugin(Star):
 
         risk_aborted = False
         risk_threshold = max(1, self._cfg_int("risk_abort_threshold", 3, minimum=1))
+        min_up_followers = self._cfg_int("min_up_followers", 0, minimum=0)
         for item in unseen:
             if len(picked) >= remaining:
                 break
@@ -1052,6 +1101,18 @@ class BiliScrollPlugin(Star):
                 # 瞬时失败：不写 seen、不烧候选，下一轮还能重试
                 transient_failures += 1
                 self.logger.warning("[bili-scroll] 跳过 %s（详情失败，不判重）：%s", item["bvid"], exc)
+                continue
+
+            if not logic.meets_up_followers(detail, min_up_followers):
+                fans_text = logic.format_count_cn(detail.get("up_followers"))
+                floor_text = logic.format_count_cn(min_up_followers)
+                seen_entries.append(
+                    (detail["bvid"], today, f"跳过（UP粉丝不足：{fans_text}<{floor_text}）")
+                )
+                digest_lines.append(
+                    f"- {today} · {detail['bvid']} · {detail['title']} · {detail['up']} · "
+                    f"跳过（UP粉丝 {fans_text} < {floor_text}） · {detail['url']}"
+                )
                 continue
 
             try:
@@ -1143,6 +1204,7 @@ class BiliScrollPlugin(Star):
                 vision_used,
                 summary_used,
             )
+        picked = logic.rank_picked(picked)
         level = str(self._cfg("report_level", "full") or "full")
         report = logic.render_report(
             f"{today} {now.strftime('%H:%M')}",
@@ -1172,7 +1234,7 @@ class BiliScrollPlugin(Star):
         state["last_picked"] = [
             {
                 key: item.get(key)
-                for key in ("bvid", "title", "url", "up", "desc", "one_liner", "reason")
+                for key in ("bvid", "title", "url", "up", "desc", "one_liner", "reason", "quality")
             }
             for item in picked[:5]
         ]
@@ -1194,8 +1256,15 @@ class BiliScrollPlugin(Star):
                 f"B 站连续风控 {self.client.risk_count} 次，已熔断并暂停 {cooldown_minutes} 分钟。",
             )
 
-        await self._deliver(umo, report, picked, skipped_no_subtitle, examined, level)
-        if transient_failures and self._dm_mode() != "only":
+        await self._deliver(
+            umo, report, picked, skipped_no_subtitle, examined, level, source=source
+        )
+        if (
+            transient_failures
+            and source != "auto"
+            and self._dm_mode() != "only"
+            and self._chat_push_style() == "markdown"
+        ):
             await self._push(umo, f"本轮有 {transient_failures} 条因网络/接口失败跳过，下一轮会重试。")
         if picked and bool(self._cfg("auto_comment", False)) and not risk_aborted:
             await self._maybe_comment(umo, picked)
@@ -1356,15 +1425,28 @@ class BiliScrollPlugin(Star):
         ttl_days = self._cfg_int("judge_cache_days", 7)
         preference_weight = self._cfg_int("preference_weight", 70, minimum=0)
         threshold = self._cfg_int("pick_threshold", 65, minimum=0)
+        min_quality = self._cfg_int("min_quality", 55, minimum=0)
         key = str(item.get("bvid") or "")
-        cache_key = f"{key}|p{int(preference)}|w{int(preference_weight)}|t{int(threshold)}"
+        legacy_cache_key = (
+            f"{key}|p{int(preference)}|w{int(preference_weight)}|t{int(threshold)}"
+        )
+        cache_key = f"{legacy_cache_key}|q{int(min_quality)}"
         if ttl_days and key and isinstance(cache, dict):
-            hit = cache.get(cache_key)
+            hit = cache.get(cache_key) or cache.get(legacy_cache_key)
             if isinstance(hit, dict) and isinstance(hit.get("verdict"), dict):
                 age = datetime.now().timestamp() - float(hit.get("ts") or 0)
                 if age <= ttl_days * 86400:
                     self.logger.info("[bili-scroll] 命中判断缓存：%s", key)
                     verdict = dict(hit["verdict"])
+                    score = logic.score_candidate(
+                        preference, verdict.get("quality", 0), preference_weight
+                    )
+                    verdict["score"] = score
+                    verdict["threshold"] = int(threshold)
+                    verdict["min_quality"] = int(min_quality)
+                    verdict["worth"] = logic.is_worth_picking(
+                        score, threshold, verdict.get("quality", 0), min_quality
+                    )
                     verdict["cached"] = True
                     return verdict
 
@@ -1398,8 +1480,11 @@ class BiliScrollPlugin(Star):
         verdict["preference_weight"] = int(preference_weight)
         verdict["score"] = score
         verdict["threshold"] = int(threshold)
-        # 最终是否入选：用户偏好权重更高，模型质量只占 (100-preference_weight)%
-        verdict["worth"] = score >= int(threshold)
+        verdict["min_quality"] = int(min_quality)
+        # 最终是否入选：综合分达标且内容质量不低于硬底线 min_quality，挡住标题党/低质水视频
+        verdict["worth"] = logic.is_worth_picking(
+            score, threshold, verdict["quality"], min_quality
+        )
         if ttl_days and key and isinstance(cache, dict):
             cache[cache_key] = {"verdict": verdict, "ts": datetime.now().timestamp()}
         return verdict
@@ -1854,6 +1939,49 @@ class BiliScrollPlugin(Star):
         mode = str(self._cfg("dm_share_mode", "single") or "single").strip().lower()
         return mode if mode in ("digest", "single") else "single"
 
+    def _chat_push_style(self) -> str:
+        style = str(self._cfg("chat_push_style", "persona") or "persona").strip().lower()
+        return style if style in ("persona", "markdown") else "persona"
+
+    async def _compose_chat_notice(
+        self,
+        umo: str,
+        items: list[dict],
+        *,
+        shared_via_dm: bool,
+        dm_count: int = 0,
+    ) -> str:
+        """用当前会话人设生成一条简短自然的 QQ 主动消息（无链接、无完整标题、无 BV 号）。"""
+        if not items:
+            return ""
+        fallback = logic.fallback_chat_notice(
+            items, shared_via_dm=shared_via_dm, dm_count=dm_count
+        )
+        if self._llm_remaining() <= 0:
+            return fallback
+        persona = await self._persona_prompt(umo)
+        style_hint = str(self._cfg("chat_notice_hint", "") or "").strip()
+        system, prompt = logic.build_chat_notice_prompt(
+            persona,
+            items,
+            shared_via_dm=shared_via_dm,
+            dm_count=dm_count,
+            limit=120,
+            style_hint=style_hint,
+        )
+        try:
+            response = await self._llm_generate(
+                umo=umo,
+                prompt=prompt,
+                system_prompt=system,
+                timeout=min(45.0, float(self._cfg("judge_timeout", 90) or 90)),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("[bili-scroll] 生成人设分享提醒失败，改用兜底：%s", exc)
+            return fallback
+        cleaned = logic.clean_chat_notice(getattr(response, "completion_text", ""), limit=160)
+        return cleaned or fallback
+
     async def _deliver(
         self,
         umo: str,
@@ -1862,18 +1990,58 @@ class BiliScrollPlugin(Star):
         skipped: int,
         examined: int,
         level: str,
+        *,
+        source: str = "manual",
     ) -> None:
-        """按 dm_mode 投递：off=只推聊天；only=只发 B 站私信；both=两边都发。"""
+        """按 dm_mode 与 chat_push_style 投递：本地日报与聊天自然分享解耦。"""
         mode = self._dm_mode()
+        dm_sent_items: list[dict] = []
         if picked and mode in ("only", "both"):
             if self._dm_share_mode() == "single":
-                await self._send_dm_single(picked)
-            else:
-                await self._send_dm(picked)
-        if mode != "only":
+                dm_sent_items = await self._send_dm_single_items(picked)
+            elif await self._send_dm(picked):
+                dm_sent_items = list(picked)
+        if mode == "only":
+            return
+        if self._chat_push_style() == "markdown":
             pushed = await self._push_report(umo, report, picked, skipped, examined, level)
             if pushed:
-                self._record_sent("push", umo, picked, extra={"level": level})
+                self._record_sent("push", umo, picked, extra={"level": level, "style": "markdown"})
+            return
+
+        # persona 模式：像真人刚在 B 站分享完视频切回 QQ 随口提一句
+        if mode == "both":
+            notice_items = dm_sent_items[:3]
+            shared_via_dm = bool(dm_sent_items)
+            dm_count = len(dm_sent_items)
+        else:
+            notice_items = picked[:3]
+            shared_via_dm = False
+            dm_count = 0
+
+        if not notice_items:
+            if source != "auto":
+                if picked and mode == "both":
+                    await self._push(umo, "刚逛了一圈，挑到的几条今天私信额度已满或发过了，就没重复打扰你。")
+                else:
+                    await self._push(umo, "刚去B站逛了一圈，这轮没刷到特别想安利的。")
+            return
+
+        notice = await self._compose_chat_notice(
+            umo, notice_items, shared_via_dm=shared_via_dm, dm_count=dm_count
+        )
+        if notice and await self._push(umo, notice):
+            self._record_sent(
+                "push",
+                umo,
+                notice_items,
+                extra={
+                    "level": level,
+                    "style": "persona",
+                    "text": notice,
+                    "via_dm": shared_via_dm,
+                },
+            )
 
     async def _send_dm(self, picked: list[dict]) -> bool:
         limit = self._cfg_int("dm_text_limit", 500, minimum=100)
@@ -1897,14 +2065,18 @@ class BiliScrollPlugin(Star):
         return True
 
     async def _send_dm_single(self, picked: list[dict]) -> int:
-        """逐条分享：每条一个纯文本私信，带标题/UP/一句话/BV 链接。
+        """逐条分享：返回实际成功发送的条数。"""
+        return len(await self._send_dm_single_items(picked))
+
+    async def _send_dm_single_items(self, picked: list[dict]) -> list[dict]:
+        """逐条分享：返回实际成功发送的视频列表。
 
         防重复与防刷屏：当天已分享的 BV 跳过；每轮最多 dm_share_limit 条、
         每天最多 dm_share_daily_limit 条；两条之间间隔 dm_share_interval 秒。
         私信是写操作，失败不重试（避免重复发送）。
         """
         if not picked:
-            return 0
+            return []
         limit = self._cfg_int("dm_text_limit", 500, minimum=100)
         per_round = self._cfg_int("dm_share_limit", 3, minimum=1)
         daily_limit = self._cfg_int("dm_share_daily_limit", 10, minimum=1)
@@ -1921,7 +2093,7 @@ class BiliScrollPlugin(Star):
             self.logger.info(
                 "[bili-scroll] B站私信逐条分享：今天已达上限 %s 条，跳过", daily_limit
             )
-            return 0
+            return []
         selected = logic.select_dm_share_items(picked, shared, min(per_round, remaining))
         if not selected:
             self.logger.info(
@@ -1929,9 +2101,9 @@ class BiliScrollPlugin(Star):
                 len(shared),
                 daily_limit,
             )
-            return 0
+            return []
 
-        sent = 0
+        sent_items: list[dict] = []
         for idx, item in enumerate(selected):
             bvid = str(item.get("bvid") or "").strip()
             if not bvid:
@@ -1982,7 +2154,7 @@ class BiliScrollPlugin(Star):
                 share_kind = "text"
 
             shared.append(bvid)
-            sent += 1
+            sent_items.append(item)
             self._record_sent(
                 "dm",
                 f"bili:{receiver or self.client.own_uid()}",
@@ -1996,9 +2168,9 @@ class BiliScrollPlugin(Star):
             if idx < len(selected) - 1:
                 await asyncio.sleep(interval)
 
-        if sent:
-            self.logger.info("[bili-scroll] B站私信逐条分享：本轮发送 %s 条", sent)
-        return sent
+        if sent_items:
+            self.logger.info("[bili-scroll] B站私信逐条分享：本轮发送 %s 条", len(sent_items))
+        return sent_items
 
     def _record_sent(self, kind: str, target: str, picked: list[dict], extra: dict | None = None) -> None:
         """把「发过什么」落到 sent.jsonl，供注入上下文与工具查询。"""
@@ -2015,9 +2187,13 @@ class BiliScrollPlugin(Star):
                     {
                         "bvid": item.get("bvid", ""),
                         "title": item.get("title", ""),
+                        "up": item.get("up", ""),
                         "url": item.get("url", ""),
+                        "one_liner": str(item.get("one_liner") or "")[:80],
+                        "reason": str(item.get("reason") or "")[:160],
+                        "quality": int(item.get("quality") or 0),
                     }
-                    for item in (picked or [])[:5]
+                    for item in (picked or [])[:8]
                 ],
             }
             if extra:
